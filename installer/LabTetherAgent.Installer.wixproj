@@ -9,7 +9,8 @@
     <OutputName>labtether-agent-win-x64</OutputName>
     <InstallerPlatform>x64</InstallerPlatform>
     <ProductVersion Condition="'$(ProductVersion)' == ''">2.0.1</ProductVersion>
-    <DefineConstants>ProductVersion=$(ProductVersion);PayloadDir=$(PayloadDir)</DefineConstants>
+    <MsiCompressionLevel Condition="'$(MsiCompressionLevel)' == ''">high</MsiCompressionLevel>
+    <DefineConstants>ProductVersion=$(ProductVersion);PayloadDir=$(PayloadDir);MsiCompressionLevel=$(MsiCompressionLevel)</DefineConstants>
     <!--
       ICE38/ICE64/ICE91 target per-machine and roaming layouts. A per-user
       package that installs into %LocalAppData% uses file key paths for the

@@ -170,20 +170,19 @@ public sealed class AppStateCaFileCheckTests : IDisposable
 
     private AppState Owner(AgentSettings settings)
     {
-        var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-            "WindowsPowerShell", "v1.0", "powershell.exe");
+        var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
         var process = new AgentProcess(info =>
         {
             lock (_launched) _launched.Add(info);
-            info.ArgumentList.Add("-NoProfile");
-            info.ArgumentList.Add("-NonInteractive");
-            info.ArgumentList.Add("-Command");
-            info.ArgumentList.Add("exit 0");
+            info.ArgumentList.Add("/d");
+            info.ArgumentList.Add("/s");
+            info.ArgumentList.Add("/c");
+            info.ArgumentList.Add("exit /b 0");
             return new System.Diagnostics.Process { StartInfo = info };
         });
         return new AppState(settings, new CredentialStore(false, Path.Combine(_root, "credentials")),
             process, new LocalApiClient(), () => shell,
-            // Never enumerate or kill unrelated PowerShell processes.
+            // Never enumerate or kill unrelated cmd.exe processes.
             killOrphanedAgents: _ => { });
     }
 

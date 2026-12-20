@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import stat
+import struct
 import unicodedata
 import zipfile
 from dataclasses import dataclass
@@ -27,6 +28,14 @@ WINDOWS_RESERVED_BASENAMES = {
     *(f"lpt{number}" for number in range(1, 10)),
 }
 ZIP_CENTRAL_DIRECTORY_SIGNATURE = b"PK\x01\x02"
+ZIP_EOCD_SIGNATURE = b"PK\x05\x06"
+ZIP64_EOCD_LOCATOR_SIGNATURE = b"PK\x06\x07"
+ZIP64_EOCD_SIGNATURE = b"PK\x06\x06"
+ZIP_EOCD_SIZE = 22
+ZIP_MAX_COMMENT_SIZE = 65535
+ZIP64_LOCATOR_SIZE = 20
+ZIP64_EOCD_MIN_SIZE = 56
+MAXIMUM_CENTRAL_DIRECTORY_BYTES = 64 * 1024 * 1024
 
 
 class ArchivePolicyError(RuntimeError):
@@ -41,31 +50,89 @@ class ValidatedEntry:
     collision_key: str
 
 
+def _read_central_directory_bounds(handle, file_size: int) -> tuple[int, int, int]:
+    tail_size = min(file_size, ZIP_EOCD_SIZE + ZIP_MAX_COMMENT_SIZE)
+    if tail_size < ZIP_EOCD_SIZE:
+        raise ArchivePolicyError("archive end-of-central-directory record is missing")
+    tail_offset = file_size - tail_size
+    handle.seek(tail_offset)
+    tail = handle.read(tail_size)
+    search_end = len(tail)
+    eocd_index = -1
+    while True:
+        candidate = tail.rfind(ZIP_EOCD_SIGNATURE, 0, search_end)
+        if candidate < 0:
+            break
+        if candidate + ZIP_EOCD_SIZE <= len(tail):
+            comment_length = struct.unpack_from("<H", tail, candidate + 20)[0]
+            if candidate + ZIP_EOCD_SIZE + comment_length == len(tail):
+                eocd_index = candidate
+                break
+        search_end = candidate
+    if eocd_index < 0:
+        raise ArchivePolicyError("archive end-of-central-directory record is missing")
+
+    eocd_offset = tail_offset + eocd_index
+    disk_num, disk_cd, entries_on_disk, total_entries, cd_size, cd_offset = struct.unpack_from(
+        "<HHHHII", tail, eocd_index + 4
+    )
+    if total_entries == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF or disk_num == 0xFFFF or disk_cd == 0xFFFF:
+        if eocd_offset < ZIP64_LOCATOR_SIZE:
+            raise ArchivePolicyError("archive ZIP64 end-of-central-directory locator is missing")
+        handle.seek(eocd_offset - ZIP64_LOCATOR_SIZE)
+        locator = handle.read(ZIP64_LOCATOR_SIZE)
+        loc_sig, loc_disk, zip64_offset, total_disks = struct.unpack("<IIQI", locator)
+        if loc_sig != int.from_bytes(ZIP64_EOCD_LOCATOR_SIGNATURE, "little") or loc_disk != 0 or total_disks != 1:
+            raise ArchivePolicyError("archive ZIP64 locator is invalid")
+        if zip64_offset + ZIP64_EOCD_MIN_SIZE > eocd_offset - ZIP64_LOCATOR_SIZE:
+            raise ArchivePolicyError("archive ZIP64 end-of-central-directory record is out of bounds")
+        handle.seek(zip64_offset)
+        header64 = handle.read(ZIP64_EOCD_MIN_SIZE)
+        sig64, _, _, _, disk_num, disk_cd, entries_on_disk, total_entries, cd_size, cd_offset = struct.unpack(
+            "<IQHHIIQQQQ", header64
+        )
+        if sig64 != int.from_bytes(ZIP64_EOCD_SIGNATURE, "little"):
+            raise ArchivePolicyError("archive ZIP64 end-of-central-directory record is invalid")
+        record_limit = zip64_offset
+    else:
+        record_limit = eocd_offset
+
+    if disk_num != 0 or disk_cd != 0 or entries_on_disk != total_entries:
+        raise ArchivePolicyError("multi-disk archives are not allowed")
+    if cd_size > MAXIMUM_CENTRAL_DIRECTORY_BYTES or cd_offset > record_limit or cd_size > record_limit - cd_offset:
+        raise ArchivePolicyError("archive central directory is out of bounds")
+    return total_entries, cd_size, cd_offset
+
+
 def _validate_raw_central_directory_names(archive_path: Path) -> None:
     """Reject raw ZIP names before pathlib/zipfile can normalize them on Windows."""
-    data = archive_path.read_bytes()
+    with archive_path.open("rb") as handle:
+        handle.seek(0, os.SEEK_END)
+        file_size = handle.tell()
+        total_entries, cd_size, cd_offset = _read_central_directory_bounds(handle, file_size)
+        handle.seek(cd_offset)
+        data = handle.read(cd_size)
+    if len(data) != cd_size:
+        raise ArchivePolicyError("archive central directory is truncated")
     offset = 0
     names_seen = 0
-    while True:
-        signature_offset = data.find(ZIP_CENTRAL_DIRECTORY_SIGNATURE, offset)
-        if signature_offset < 0:
-            break
-        if len(data) < signature_offset + 46:
+    while offset < cd_size:
+        if cd_size - offset < 46:
             raise ArchivePolicyError("archive central directory is truncated")
-        name_length = int.from_bytes(data[signature_offset + 28 : signature_offset + 30], "little")
-        extra_length = int.from_bytes(data[signature_offset + 30 : signature_offset + 32], "little")
-        comment_length = int.from_bytes(data[signature_offset + 32 : signature_offset + 34], "little")
-        name_start = signature_offset + 46
+        if data[offset : offset + 4] != ZIP_CENTRAL_DIRECTORY_SIGNATURE:
+            raise ArchivePolicyError("archive central directory contains an invalid header")
+        name_length, extra_length, comment_length = struct.unpack_from("<HHH", data, offset + 28)
+        name_start = offset + 46
         name_end = name_start + name_length
-        if len(data) < name_end:
+        next_offset = name_end + extra_length + comment_length
+        if next_offset > cd_size:
             raise ArchivePolicyError("archive central-directory path is truncated")
-        raw_name = data[name_start:name_end]
-        if b"\\" in raw_name:
+        if b"\\" in data[name_start:name_end]:
             raise ArchivePolicyError("archive contains a raw backslash path")
         names_seen += 1
-        offset = name_end + extra_length + comment_length
-    if names_seen == 0:
-        raise ArchivePolicyError("archive contains no central-directory entries")
+        offset = next_offset
+    if names_seen == 0 or names_seen != total_entries:
+        raise ArchivePolicyError("archive central-directory entry count is inconsistent")
 
 
 def _validate_entry_name(name: str, is_directory: bool) -> tuple[str, str]:

@@ -1,10 +1,23 @@
 name: CI
 on:
-  # No run on main after a merge: main requires an up-to-date branch, so the
-  # pull request run already tested the merged code. Before a release, run
-  # this workflow by hand on main; that run does every check.
+  # No full CI run on main after a merge: main requires an up-to-date branch,
+  # so the pull request run already tested the merged code. Pushes to main
+  # only warm the NuGet cache when toolchain or project files change. Before a
+  # release, run this workflow by hand on main; that run does every check.
   pull_request:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - global.json
+      - src/LabTetherAgent/LabTetherAgent.csproj
+      - tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj
+      - installer/LabTetherAgent.Installer.wixproj
+
+env:
+  AGENT_CORE_REF: ea5b92457a9dd2fdd4eb67fbde2e3a87514fb0bb
+  AGENT_CORE_VERSION: ci-ea5b92457a9d
+  GO_VERSION: '1.27.3'
 
 permissions:
   contents: read
@@ -14,7 +27,39 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
 
 jobs:
+  warm-nuget:
+    if: github.event_name == 'push'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.403'
+      - name: Cache NuGet packages
+        id: nuget-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/LabTetherAgent/LabTetherAgent.csproj', 'tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj', 'installer/LabTetherAgent.Installer.wixproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+      - name: Restore NuGet packages for app, tests, and installer
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -t:Restore -p:Platform=x64 -p:Configuration=Debug -p:RuntimeIdentifiers=win-x64 -nologo -verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw "App/test restore failed with exit code $LASTEXITCODE" }
+          msbuild installer/LabTetherAgent.Installer.wixproj -t:Restore -p:Platform=x64 -p:Configuration=Release -nologo -verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { throw "Installer restore failed with exit code $LASTEXITCODE" }
+
   line-limit:
+    if: github.event_name != 'push'
     name: Handwritten code / 500-line limit
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -24,8 +69,27 @@ jobs:
           persist-credentials: false
       - name: Check line-limit gate behavior
         run: python3 -m unittest scripts/ci/test_line_limit.py
+      - name: Read pinned cloc SHA-256
+        id: cloc-meta
+        run: |
+          set -euo pipefail
+          sha="$(python3 -c 'import sys; sys.path.insert(0, "scripts/ci"); import importlib.util; s=importlib.util.spec_from_file_location("c", "scripts/ci/check-line-limit.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.CLOC_SHA256)')"
+          test -n "${sha}"
+          echo "sha256=${sha}" >> "${GITHUB_OUTPUT}"
+      - name: Cache cloc 2.10
+        id: cloc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cloc-2.10
+          key: cloc-2.10-${{ steps.cloc-meta.outputs.sha256 }}
+      - name: Download pinned cloc 2.10
+        if: steps.cloc-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/cloc-2.10"
+          curl -fsSL "https://raw.githubusercontent.com/AlDanial/cloc/eb5cef64db2b2d4380f501568cc584b7cab4ba50/cloc" -o "${RUNNER_TEMP}/cloc-2.10/cloc"
+          echo "${{ steps.cloc-meta.outputs.sha256 }}  ${RUNNER_TEMP}/cloc-2.10/cloc" | sha256sum -c -
       - name: Enforce full-repository line limit
-        run: python3 scripts/ci/check-line-limit.py
+        run: python3 scripts/ci/check-line-limit.py --cloc "${RUNNER_TEMP}/cloc-2.10/cloc"
       - name: Block personal details
         run: python3 scripts/ci/check-private-info.py
       # The release scripts refuse a tag whose tracked files hold a
@@ -33,8 +97,19 @@ jobs:
       # instead: v2.0.0 was tagged once with a literal test certificate.
       - name: Check release tracked-source policy
         run: bash scripts/release/check-tracked-source-policy.sh
+      - name: Enforce hosted workflow release boundary
+        run: |
+          bash scripts/release/test-source-only-workflows.sh
+          bash scripts/release/test-certum-secret-transport.sh
+      - name: Test safe release archive extractor
+        run: python3 -B scripts/release/test_safe_extract_windows_release.py
+      # The tests decode the protocol's /agent/status fixtures; a copy that
+      # differs from the commit it names must not pass.
+      - name: Check the local agent contract copy
+        run: python3 -B scripts/localagent-contract.py verify
 
   qa-plan:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -66,33 +141,68 @@ jobs:
           fi
           python -B scripts/qa/select_native_contracts.py "${args[@]}"
 
-  build-and-test:
-    needs: [line-limit, qa-plan]
-    if: ${{ !cancelled() && (needs.line-limit.result != 'success' || needs.qa-plan.result != 'success' || needs.qa-plan.outputs.native_build != 'false') }}
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 25
+  bundled-agent:
+    needs: [qa-plan]
+    if: github.event_name != 'push' && needs.qa-plan.result == 'success' && needs.qa-plan.outputs.native_build != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      cache-key: ${{ steps.agent-cache-key.outputs.key }}
     steps:
-      - name: Require source-size gate
-        shell: bash
-        env:
-          LINE_LIMIT_RESULT: ${{ needs.line-limit.result }}
-          QA_PLAN_RESULT: ${{ needs.qa-plan.result }}
-        run: |
-          test "${LINE_LIMIT_RESULT}" = success
-          test "${QA_PLAN_RESULT}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Enforce hosted workflow release boundary
+      - name: Compute LF-normalized bundled agent cache key
+        id: agent-cache-key
         shell: bash
         run: |
-          bash scripts/release/test-source-only-workflows.sh
-          bash scripts/release/test-certum-secret-transport.sh
-      - name: Test cross-platform release archive policy
+          set -euo pipefail
+          sha="$(tr -d '\r' < scripts/build-bundled-agent.sh | sha256sum | awk '{print $1}')"
+          echo "key=bundled-agent-windows-amd64-go${GO_VERSION}-${AGENT_CORE_REF}-${AGENT_CORE_VERSION}-${sha}" >> "${GITHUB_OUTPUT}"
+      - name: Restore cached bundled Go agent
+        id: agent-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            src/LabTetherAgent/Assets/labtether-agent.exe
+            src/LabTetherAgent/Assets/AGENT_VERSION
+          key: ${{ steps.agent-cache-key.outputs.key }}
+          enableCrossOsArchive: true
+      - name: Check out bundled agent core
+        if: steps.agent-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: labtether/labtether-agent
+          # Coordinated release contract: this exact SHA must match the Go
+          # agent source accepted by the root-cause release gate.
+          ref: ${{ env.AGENT_CORE_REF }}
+          path: agent-core
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: steps.agent-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: agent-core/go.sum
+      - name: Build bundled Go agent core
+        if: steps.agent-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: >-
+          ./scripts/build-bundled-agent.sh
+          --agent-repo "${GITHUB_WORKSPACE}/agent-core"
+          --version "${AGENT_CORE_VERSION}"
+
+  build-and-test:
+    needs: [line-limit, qa-plan, bundled-agent]
+    if: github.event_name != 'push' && needs.line-limit.result == 'success' && needs.qa-plan.result == 'success' && needs.bundled-agent.result == 'success' && needs.qa-plan.outputs.native_build != 'false'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test Windows release archive policy and script syntax
         shell: pwsh
         run: |
-          python -B scripts/release/test_safe_extract_windows_release.py
-          if ($LASTEXITCODE -ne 0) { throw "Mac archive-policy fixtures failed." }
           ./scripts/release/test-windows-release-policy.ps1
           # Release-lane scripts only run on a release host; catch syntax
           # errors here instead of during a release.
@@ -101,46 +211,48 @@ jobs:
             [Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors) | Out-Null
             if ($parseErrors.Count -ne 0) { throw "PowerShell syntax error in $($script.FullName): $($parseErrors[0])" }
           }
-      - name: Check out bundled agent core
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore cached bundled Go agent
+        id: agent-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          repository: labtether/labtether-agent
-          # Coordinated release contract: this exact SHA must match the Go
-          # agent source accepted by the root-cause release gate.
-          ref: ea5b92457a9dd2fdd4eb67fbde2e3a87514fb0bb
-          path: agent-core
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.3'
+          path: |
+            src/LabTetherAgent/Assets/labtether-agent.exe
+            src/LabTetherAgent/Assets/AGENT_VERSION
+          key: ${{ needs.bundled-agent.outputs.cache-key }}
+          enableCrossOsArchive: true
+      - name: Require cached bundled Go agent
+        if: steps.agent-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "::error::Bundled Go agent cache miss; expected bundled-agent job to populate it."
+          exit 1
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: '10.0.403'
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/LabTetherAgent/LabTetherAgent.csproj', 'tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj', 'installer/LabTetherAgent.Installer.wixproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       # WinUI/MSIX projects use MSBuild tasks that ship with Visual Studio,
       # not the bare dotnet SDK. setup-msbuild puts the VS MSBuild on PATH
       # so the PRI/AppxPackage tasks resolve during restore and build.
       # (Release.yml uses the same pattern for tag source verification.)
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
-      - name: Build bundled Go agent core
-        shell: bash
-        run: >-
-          ./scripts/build-bundled-agent.sh
-          --agent-repo "${GITHUB_WORKSPACE}/agent-core"
-          --version "ci-${GITHUB_SHA}"
-      # The tests decode the protocol's /agent/status fixtures; a copy that
-      # differs from the commit it names must not pass.
-      - name: Check the local agent contract copy
-        run: python -B scripts/localagent-contract.py verify
-      - name: Restore
-        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -t:Restore -p:Platform=x64 -p:Configuration=Debug
-      - name: Build
-        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -t:Build -p:Platform=x64 -p:Configuration=Debug -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:RequireBundledAgent=true
+      - name: Restore and build
+        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -restore -t:Build -m -p:UseSharedCompilation=true -p:Platform=x64 -p:Configuration=Debug -p:RuntimeIdentifiers=win-x64 -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:RequireBundledAgent=true
       - name: Test
         run: dotnet test --no-build --no-restore tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -p:Platform=x64 -c Debug
       - name: Validate bundled child in build output
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $expectedVersion = (Get-Content -LiteralPath "src/LabTetherAgent/Assets/AGENT_VERSION" -Raw).Trim()
+          if ($expectedVersion -ne $env:AGENT_CORE_VERSION) {
+            throw "Bundled AGENT_VERSION '$expectedVersion' does not match '$env:AGENT_CORE_VERSION'."
+          }
           $children = @(Get-ChildItem -Path "src/LabTetherAgent/bin" -Filter "labtether-agent.exe" -File -Recurse)
           if ($children.Count -eq 0) {
             throw "Build output does not contain Assets/labtether-agent.exe."
@@ -150,7 +262,7 @@ jobs:
               throw "Bundled child was copied to an unexpected location: $($child.FullName)"
             }
             $help = & $child.FullName help
-            $expectedHelp = "labtether-agent ci-$env:GITHUB_SHA"
+            $expectedHelp = "labtether-agent $expectedVersion"
             if ($LASTEXITCODE -ne 0 -or @($help)[0] -ne $expectedHelp) {
               throw "Bundled child failed its help smoke test: $($child.FullName)"
             }
@@ -159,36 +271,40 @@ jobs:
   installed-product-contract:
     # Runs beside build-and-test, not after it: it builds its own payload
     # and uses nothing from that job.
-    needs: [qa-plan]
-    if: needs.qa-plan.outputs.native_build != 'false' && needs.qa-plan.outputs.installed == 'true'
+    needs: [qa-plan, bundled-agent]
+    if: github.event_name != 'push' && needs.qa-plan.result == 'success' && needs.bundled-agent.result == 'success' && needs.qa-plan.outputs.native_build != 'false' && needs.qa-plan.outputs.installed == 'true'
     runs-on: windows-2025-vs2026
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check out bundled agent core
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Restore cached bundled Go agent
+        id: agent-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          repository: labtether/labtether-agent
-          # Keep the installed-payload child identical to build-and-test and
-          # to the exact Go agent accepted by the root release gate.
-          ref: ea5b92457a9dd2fdd4eb67fbde2e3a87514fb0bb
-          path: agent-core
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.3'
+          path: |
+            src/LabTetherAgent/Assets/labtether-agent.exe
+            src/LabTetherAgent/Assets/AGENT_VERSION
+          key: ${{ needs.bundled-agent.outputs.cache-key }}
+          enableCrossOsArchive: true
+      - name: Require cached bundled Go agent
+        if: steps.agent-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo "::error::Bundled Go agent cache miss; expected bundled-agent job to populate it."
+          exit 1
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: '10.0.403'
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/LabTetherAgent/LabTetherAgent.csproj', 'tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj', 'installer/LabTetherAgent.Installer.wixproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
-      - name: Build bundled Go agent core
-        shell: bash
-        run: >-
-          ./scripts/build-bundled-agent.sh
-          --agent-repo "${GITHUB_WORKSPACE}/agent-core"
-          --version "ci-${GITHUB_SHA}"
       # -Msi also builds the per-user installer from this payload, runs the
       # WiX ICE validation and checks the MSI holds exactly these files.
       - name: Build and structurally smoke-test the installed payload and MSI
@@ -198,6 +314,7 @@ jobs:
           -Arch x64
           -OutputDir "${env:RUNNER_TEMP}\labtether-installed-contract"
           -Msi
+          -MsiCompressionLevel none
       - name: Report the physical-host acceptance boundary
         shell: pwsh
         env:

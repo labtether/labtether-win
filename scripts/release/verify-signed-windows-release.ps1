@@ -248,8 +248,14 @@ try {
     }
 
     $ExpectedArchiveFiles = @($PublishedByPath.Keys) + @("release-provenance.json", "signed-payloads.json")
-    Assert-SafeZipArchive $ArchivePath $WorkRoot $ExpectedArchiveFiles
-    Expand-Archive -LiteralPath $ArchivePath -DestinationPath $WorkRoot
+    $ExpectedDirectories = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($ExpectedFile in $ExpectedArchiveFiles) {
+        $Parts = @($ExpectedFile.Split('/'))
+        for ($Index = 1; $Index -lt $Parts.Count; $Index++) {
+            [void]$ExpectedDirectories.Add(($Parts[0..($Index - 1)] -join '/'))
+        }
+    }
+    [IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $WorkRoot)
     if ((Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ArchiveHash) {
         throw "Release archive changed between validation and extraction"
     }
@@ -260,6 +266,15 @@ try {
         throw "Release archive contains a reparse point"
     }
     $WorkPrefix = [IO.Path]::GetFullPath($WorkRoot).TrimEnd('\') + '\'
+    foreach ($ExtractedDir in @($ExtractedItems | Where-Object { $_.PSIsContainer })) {
+        if (-not $ExtractedDir.FullName.StartsWith($WorkPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Re-extracted directory escaped the verification root"
+        }
+        $RelativeDir = $ExtractedDir.FullName.Substring($WorkPrefix.Length).Replace('\', '/')
+        if (-not $ExpectedDirectories.Contains($RelativeDir)) {
+            throw "Release archive contains an unexpected directory entry"
+        }
+    }
     $ExtractedFiles = @($ExtractedItems | Where-Object { -not $_.PSIsContainer })
     if ($ExtractedFiles.Count -ne $ExpectedArchiveFiles.Count) {
         throw "Re-extracted release contains an unexpected file count"

@@ -184,11 +184,12 @@ sign_archive_stage() {
 sign_msi_stage() {
   local archive_check="$scratch_root/signed-archive-check"
   local staging="$scratch_root/assets"
-  local payload_signer name
+  local payload_signer archive_hash msi_hash name
   mkdir -m 700 -- "$archive_check" "$staging"
   # The MSI must be signed by the same identity as the verified ZIP payload.
   verify_final_archive_on_mac "$SIGNED_ASSETS" "$TAG" "$wrapper_commit" "$agent_commit" "$archive_check"
   payload_signer="$VERIFIED_SIGNER_ID"
+  archive_hash="$(sha256_file "$SIGNED_ASSETS/$FINAL_ARCHIVE_NAME")"
   if osslsigncode verify -in "$UNSIGNED_MSI" >/dev/null 2>&1; then
     die "unsigned MSI already contains an Authenticode signature"
   fi
@@ -209,10 +210,10 @@ sign_msi_stage() {
     [[ ! -e "$staging/$name" && -f "$OUTPUT_DIRECTORY/$name" ]] || die "refusing to overwrite an existing release asset"
   done
   assert_final_asset_allowlist "$OUTPUT_DIRECTORY" with-msi
-
-  local verify_root="$scratch_root/final-verification"
-  mkdir -m 700 -- "$verify_root"
-  verify_final_archive_on_mac "$OUTPUT_DIRECTORY" "$TAG" "$wrapper_commit" "$agent_commit" "$verify_root" with-msi
+  validate_checksum_asset "$OUTPUT_DIRECTORY"
+  [[ "$(sha256_file "$OUTPUT_DIRECTORY/$FINAL_ARCHIVE_NAME")" == "$archive_hash" ]] || die "final release archive changed during MSI signing"
+  validate_checksum_asset "$OUTPUT_DIRECTORY" "$FINAL_MSI_NAME"
+  [[ "$(sha256_file "$OUTPUT_DIRECTORY/$FINAL_MSI_NAME")" == "$msi_hash" ]] || die "final release MSI changed during output placement"
 
   printf 'Mac-local MSI signing and four-asset verification passed.\n'
   printf 'msi_sha256=%s\n' "$msi_hash"

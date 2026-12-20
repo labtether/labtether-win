@@ -243,30 +243,109 @@ validate_provenance() {
   [[ "$(tr -d '\r\n' < "$payload_root/AGENT_VERSION")" == "$tag" ]] || die "bundled child version marker does not match the release tag"
 }
 
-validate_unsigned_payload_tree() {
-  local payload_root="$1"
+validate_payload_tree() {
+  local mode="$1"
+  local payload_root="$2"
   local provenance="$payload_root/release-provenance.json"
-  local expected_count
-  local actual_count
-  local record
-  local path
-  local expected_size
-  local expected_hash
-  expected_count="$(jq -r '.published_file_count' "$provenance")"
-  actual_count="$(find "$payload_root" -type f | wc -l | tr -d ' ')"
-  [[ "$actual_count" == "$((expected_count + 1))" ]] || die "unsigned payload contains an unexpected file set"
-  while IFS= read -r record; do
-    path="$(printf '%s' "$record" | jq -r '.path')"
-    expected_size="$(printf '%s' "$record" | jq -r '.size')"
-    expected_hash="$(printf '%s' "$record" | jq -r '.sha256')"
-    assert_safe_manifest_path "$path"
-    [[ -f "$payload_root/$path" && ! -L "$payload_root/$path" ]] || die "unsigned payload is missing a provenance file"
-    [[ "$(file_size "$payload_root/$path")" == "$expected_size" ]] || die "unsigned payload size differs from provenance"
-    [[ "$(sha256_file "$payload_root/$path")" == "$expected_hash" ]] || die "unsigned payload hash differs from provenance"
-  done < <(jq -c '.published_files[]' "$provenance")
-  if find "$payload_root" -mindepth 1 -type d -empty -print -quit | grep -q .; then
-    die "unsigned payload contains an unexpected empty directory"
-  fi
+  local signed_manifest="$payload_root/$SIGNED_PAYLOAD_MANIFEST_NAME"
+  local err
+  err="$(python3 - "$mode" "$payload_root" "$provenance" "$signed_manifest" \
+    "$AUTHORED_PAYLOAD_1" "$AUTHORED_PAYLOAD_2" "$AUTHORED_PAYLOAD_3" <<'PY' 2>&1
+import hashlib, json, os, re, stat, sys
+
+mode, root, provenance_path, signed_path, a1, a2, a3 = sys.argv[1:8]
+authored = {a1, a2, a3}
+
+def fail(msg):
+    sys.stderr.write(msg + "\n")
+    sys.exit(1)
+
+def check_safe_path(p):
+    if (not isinstance(p, str) or not p or "\x00" in p or p.startswith("/") or p.endswith("/")
+            or "\\" in p or "//" in p or re.match(r"^[A-Za-z]:", p)
+            or any(seg in {"", ".", ".."} for seg in p.split("/"))):
+        fail("release manifest contains an unsafe path")
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def check_record(rec, missing_msg, size_msg, hash_msg):
+    path = rec["path"]
+    check_safe_path(path)
+    full = os.path.join(root, *path.split("/"))
+    try:
+        st = os.lstat(full)
+    except OSError:
+        fail(missing_msg)
+    if not stat.S_ISREG(st.st_mode):
+        fail(missing_msg)
+    size = rec["size"]
+    if not isinstance(size, int) or isinstance(size, bool) or st.st_size != size:
+        fail(size_msg)
+    if sha256_file(full) != rec["sha256"]:
+        fail(hash_msg)
+
+def scan_tree():
+    count, empty_dir = 0, False
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in filenames:
+            st = os.lstat(os.path.join(dirpath, name))
+            if stat.S_ISREG(st.st_mode):
+                count += 1
+        if not empty_dir:
+            for d in dirnames:
+                full_dir = os.path.join(dirpath, d)
+                if stat.S_ISDIR(os.lstat(full_dir).st_mode) and not os.listdir(full_dir):
+                    empty_dir = True
+                    break
+    return count, empty_dir
+
+try:
+    with open(provenance_path, "r", encoding="utf-8") as f:
+        prov = json.load(f)
+    actual_count, has_empty_dir = scan_tree()
+    published_count = int(prov["published_file_count"])
+    if mode == "unsigned":
+        if actual_count != published_count + 1:
+            fail("unsigned payload contains an unexpected file set")
+        for rec in prov["published_files"]:
+            check_record(rec, "unsigned payload is missing a provenance file",
+                         "unsigned payload size differs from provenance",
+                         "unsigned payload hash differs from provenance")
+        if has_empty_dir:
+            fail("unsigned payload contains an unexpected empty directory")
+    else:
+        if actual_count != published_count + 2:
+            fail("signed payload contains an unexpected file set")
+        for rec in prov["published_files"]:
+            check_safe_path(rec["path"])
+            if rec["path"] in authored:
+                continue
+            check_record(rec, "signed payload is missing a provenance file",
+                         "signed payload changed a non-authored file size",
+                         "signed payload changed a non-authored file hash")
+        with open(signed_path, "r", encoding="utf-8") as f:
+            signed = json.load(f)
+        for rec in signed["payloads"]:
+            check_record(rec, "signed payload is missing an authored file",
+                         "signed authored payload size differs from its manifest",
+                         "signed authored payload hash differs from its manifest")
+        if has_empty_dir:
+            fail("signed payload contains an unexpected empty directory")
+except SystemExit:
+    raise
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    fail(f"unable to validate {mode} payload tree: {exc}")
+PY
+)" || die "$err"
+}
+
+validate_unsigned_payload_tree() {
+  validate_payload_tree unsigned "$1"
 }
 
 validate_signed_payload_manifest() {
@@ -389,42 +468,7 @@ validate_github_release_asset_readback() {
 }
 
 validate_final_payload_tree() {
-  local payload_root="$1"
-  local provenance="$payload_root/release-provenance.json"
-  local signed_manifest="$payload_root/$SIGNED_PAYLOAD_MANIFEST_NAME"
-  local published_count
-  local actual_count
-  local record
-  local path
-  local expected_size
-  local expected_hash
-  published_count="$(jq -r '.published_file_count' "$provenance")"
-  actual_count="$(find "$payload_root" -type f | wc -l | tr -d ' ')"
-  [[ "$actual_count" == "$((published_count + 2))" ]] || die "signed payload contains an unexpected file set"
-  while IFS= read -r record; do
-    path="$(printf '%s' "$record" | jq -r '.path')"
-    assert_safe_manifest_path "$path"
-    case "$path" in
-      "$AUTHORED_PAYLOAD_1"|"$AUTHORED_PAYLOAD_2"|"$AUTHORED_PAYLOAD_3") continue ;;
-    esac
-    expected_size="$(printf '%s' "$record" | jq -r '.size')"
-    expected_hash="$(printf '%s' "$record" | jq -r '.sha256')"
-    [[ -f "$payload_root/$path" && ! -L "$payload_root/$path" ]] || die "signed payload is missing a provenance file"
-    [[ "$(file_size "$payload_root/$path")" == "$expected_size" ]] || die "signed payload changed a non-authored file size"
-    [[ "$(sha256_file "$payload_root/$path")" == "$expected_hash" ]] || die "signed payload changed a non-authored file hash"
-  done < <(jq -c '.published_files[]' "$provenance")
-  while IFS= read -r record; do
-    path="$(printf '%s' "$record" | jq -r '.path')"
-    assert_safe_manifest_path "$path"
-    expected_size="$(printf '%s' "$record" | jq -r '.size')"
-    expected_hash="$(printf '%s' "$record" | jq -r '.sha256')"
-    [[ -f "$payload_root/$path" && ! -L "$payload_root/$path" ]] || die "signed payload is missing an authored file"
-    [[ "$(file_size "$payload_root/$path")" == "$expected_size" ]] || die "signed authored payload size differs from its manifest"
-    [[ "$(sha256_file "$payload_root/$path")" == "$expected_hash" ]] || die "signed authored payload hash differs from its manifest"
-  done < <(jq -c '.payloads[]' "$signed_manifest")
-  if find "$payload_root" -mindepth 1 -type d -empty -print -quit | grep -q .; then
-    die "signed payload contains an unexpected empty directory"
-  fi
+  validate_payload_tree final "$1"
 }
 
 # Prints the signer serial of a file with exactly one valid, timestamped

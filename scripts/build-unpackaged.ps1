@@ -4,8 +4,12 @@ param(
     [string]$Configuration = "Release",
     [string]$OutputDir = "build",
     [switch]$RequireWinUiRuntimeProbe,
+    # Skip NuGet restore for iterative local QA. Clean and release builds always restore.
+    [switch]$NoRestore,
     # Also build the per-user MSI next to the payload folder (x64 only).
-    [switch]$Msi
+    [switch]$Msi,
+    # WiX CAB compression level forwarded to build-msi.ps1. Releases keep "high".
+    [ValidateSet("none", "low", "medium", "high", "mszip")][string]$MsiCompressionLevel = "high"
 )
 
 Set-StrictMode -Version Latest
@@ -93,6 +97,33 @@ function Assert-PatchedRuntimePack([string]$PublishDirectory) {
     }
 }
 
+function Resolve-MakePriFromAssets([string]$ProjectPath) {
+    $assetsPath = Join-Path (Split-Path -Parent $ProjectPath) "obj\project.assets.json"
+    if (-not (Test-Path -LiteralPath $assetsPath -PathType Leaf)) {
+        return $null
+    }
+    $assets = Get-Content -LiteralPath $assetsPath -Raw | ConvertFrom-Json
+    $pkgEntry = $assets.libraries.PSObject.Properties |
+        Where-Object { $_.Name -like "Microsoft.Windows.SDK.BuildTools/*" } |
+        Select-Object -First 1
+    if ($null -eq $pkgEntry -or [string]::IsNullOrWhiteSpace($pkgEntry.Value.path)) {
+        return $null
+    }
+    $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+    foreach ($folder in $assets.packageFolders.PSObject.Properties.Name) {
+        $binRoot = Join-Path (Join-Path $folder $pkgEntry.Value.path) "bin"
+        if (-not (Test-Path -LiteralPath $binRoot -PathType Container)) {
+            continue
+        }
+        $candidates = @(Get-ChildItem -LiteralPath $binRoot -Filter makepri.exe -File -Recurse |
+            Where-Object { $_.Directory.Name -eq $hostArch })
+        if ($candidates.Count -eq 1) {
+            return $candidates[0].FullName
+        }
+    }
+    return $null
+}
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $rid = if ($Arch -eq "arm64") { "win-arm64" } else { "win-x64" }
 if ($Msi -and $Arch -ne "x64") {
@@ -148,23 +179,28 @@ Write-Host "Building unpackaged release payload for $rid ($Configuration)..."
 # The WinUI/MSIX tooling also generates the application PRI used by an
 # unpackaged WinUI process. Disabling it produces a publish folder that builds
 # successfully but crashes in Microsoft.UI.Xaml at startup.
-& $msbuild `
-    $projectPath `
-    -restore `
-    -t:Publish `
-    "-p:Configuration=$Configuration" `
-    "-p:RuntimeIdentifier=$rid" `
-    "-p:Platform=$Arch" `
-    -p:SelfContained=true `
-    -p:WindowsPackageType=None `
-    -p:EnableMsixTooling=true `
-    -p:GenerateAppxPackageOnBuild=false `
-    -p:RequireBundledAgent=true `
-    -p:PublishTrimmed=false `
-    -p:PublishReadyToRun=false `
-    "-p:PublishDir=$publishDir\" `
-    -nologo `
-    -verbosity:minimal
+$msbuildArgs = @($projectPath)
+if (-not $NoRestore) {
+    $msbuildArgs += "-restore"
+}
+$msbuildArgs += @(
+    "-t:Publish",
+    "-p:Configuration=$Configuration",
+    "-p:RuntimeIdentifier=$rid",
+    "-p:RuntimeIdentifiers=$rid",
+    "-p:Platform=$Arch",
+    "-p:SelfContained=true",
+    "-p:WindowsPackageType=None",
+    "-p:EnableMsixTooling=true",
+    "-p:GenerateAppxPackageOnBuild=false",
+    "-p:RequireBundledAgent=true",
+    "-p:PublishTrimmed=false",
+    "-p:PublishReadyToRun=false",
+    "-p:PublishDir=$publishDir\",
+    "-nologo",
+    "-verbosity:minimal"
+)
+& $msbuild @msbuildArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Publish failed with exit code $LASTEXITCODE"
 }
@@ -194,18 +230,22 @@ foreach ($requiredPath in @(
 Assert-PatchedRuntimePack $publishDir
 
 # Resolve the same pinned SDK tool used by the completed restore/publish.
-# An installed system SDK may be older than the project package.
-$makePriOutput = @(& $msbuild $projectPath `
-    -getProperty:MakePriExeFullPath `
-    "-p:Configuration=$Configuration" `
-    "-p:RuntimeIdentifier=$rid" `
-    "-p:Platform=$Arch" `
-    -p:WindowsPackageType=None `
-    -nologo -verbosity:quiet)
-if ($LASTEXITCODE -ne 0 -or $makePriOutput.Count -ne 1) {
-    throw "Unable to resolve makepri.exe from the restored Windows SDK package."
+# Read project.assets.json first to skip a second full MSBuild evaluation.
+$makePri = Resolve-MakePriFromAssets $projectPath
+if ([string]::IsNullOrWhiteSpace($makePri)) {
+    $makePriOutput = @(& $msbuild $projectPath `
+        -getProperty:MakePriExeFullPath `
+        "-p:Configuration=$Configuration" `
+        "-p:RuntimeIdentifier=$rid" `
+        "-p:RuntimeIdentifiers=$rid" `
+        "-p:Platform=$Arch" `
+        -p:WindowsPackageType=None `
+        -nologo -verbosity:quiet)
+    if ($LASTEXITCODE -ne 0 -or $makePriOutput.Count -ne 1) {
+        throw "Unable to resolve makepri.exe from the restored Windows SDK package."
+    }
+    $makePri = $makePriOutput[0].Trim()
 }
-$makePri = $makePriOutput[0].Trim()
 if ((Split-Path -Leaf $makePri) -ne "makepri.exe" -or
     -not (Test-Path -LiteralPath $makePri -PathType Leaf)) {
     throw "The restored Windows SDK resolved an invalid makepri.exe path: $makePri"
@@ -264,5 +304,5 @@ if ($Msi) {
     if (Test-Path -LiteralPath $msiPath -PathType Leaf) {
         Remove-Item -LiteralPath $msiPath -Force
     }
-    & (Join-Path $PSScriptRoot "build-msi.ps1") -PayloadDir $publishDir -OutputPath $msiPath
+    & (Join-Path $PSScriptRoot "build-msi.ps1") -PayloadDir $publishDir -OutputPath $msiPath -MsiCompressionLevel $MsiCompressionLevel
 }

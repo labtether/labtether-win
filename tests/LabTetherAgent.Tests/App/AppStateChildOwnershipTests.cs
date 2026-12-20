@@ -57,7 +57,6 @@ public class AppStateChildOwnershipTests
     private sealed class ChildFixture : IAsyncDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), $"labtether-child-owner-{Guid.NewGuid():N}");
-        private readonly string _gatePath;
         private readonly ConcurrentQueue<Action> _exitNotifications = new();
         private readonly List<System.Diagnostics.Process> _children = [];
         private readonly List<System.Diagnostics.Process> _ownedHandles = [];
@@ -75,20 +74,20 @@ public class AppStateChildOwnershipTests
         public ChildFixture(bool firstChildExits, bool delayStop, bool delayExit)
         {
             Directory.CreateDirectory(_root);
-            _gatePath = Path.Combine(_root, "release-output");
-            var binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-                "WindowsPowerShell", "v1.0", "powershell.exe");
+            var binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
             Assert.True(File.Exists(binary));
             var process = new AgentProcess(info =>
             {
-                info.ArgumentList.Add("-NoProfile");
-                info.ArgumentList.Add("-NonInteractive");
-                info.ArgumentList.Add("-Command");
-                var command = _children.Count == 0
-                    ? (firstChildExits ? "exit 7" : "Start-Sleep -Seconds 30")
-                    : "while (!(Test-Path -LiteralPath $env:LT_OWNER_GATE)) { Start-Sleep -Milliseconds 20 }; Write-Output 'replacement-alive'; Start-Sleep -Seconds 30";
+                info.ArgumentList.Add("/d");
+                info.ArgumentList.Add("/s");
+                info.ArgumentList.Add("/c");
+                var isReplacement = _children.Count > 0;
+                if (isReplacement)
+                    info.RedirectStandardInput = true;
+                var command = !isReplacement
+                    ? (firstChildExits ? "exit /b 7" : "ping.exe -n 31 127.0.0.1 >nul")
+                    : "set /p _=&&echo replacement-alive&ping.exe -n 31 127.0.0.1 >nul";
                 info.ArgumentList.Add(command);
-                info.Environment["LT_OWNER_GATE"] = _gatePath;
                 var child = new System.Diagnostics.Process { StartInfo = info };
                 _children.Add(child);
                 return child;
@@ -122,8 +121,9 @@ public class AppStateChildOwnershipTests
             Owner = new AppState(Settings, new CredentialStore(false, Path.Combine(_root, "credentials")),
                 process, Api, () => binary,
                 // The fixture owns only its two children. Never enumerate or
-                // kill other PowerShell processes on the shared QA host.
-                killOrphanedAgents: _ => { });
+                // kill other cmd.exe processes on the shared QA host.
+                killOrphanedAgents: _ => { },
+                startupPollDelay: TimeSpan.FromMilliseconds(20));
         }
 
         public void Start()
@@ -166,7 +166,9 @@ public class AppStateChildOwnershipTests
 
         public async Task ExpectReplacementOutput()
         {
-            File.WriteAllText(_gatePath, "release");
+            var replacement = _children[^1];
+            await replacement.StandardInput.WriteLineAsync("release");
+            await replacement.StandardInput.FlushAsync();
             await _replacementOutput.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
 

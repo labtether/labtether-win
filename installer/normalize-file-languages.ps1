@@ -22,33 +22,59 @@ function Invoke-Msi($Target, [string]$Member, [object[]]$Arguments = @(), [strin
     return $Target.GetType().InvokeMember($Member, [Reflection.BindingFlags]$Kind, $null, $Target, $Arguments)
 }
 
-$installer = New-Object -ComObject WindowsInstaller.Installer
-$database = Invoke-Msi $installer "OpenDatabase" @([IO.Path]::GetFullPath($MsiPath), 1)
-$view = Invoke-Msi $database "OpenView" @('SELECT `File`, `FileName`, `Language` FROM `File`')
-Invoke-Msi $view "Execute" | Out-Null
-$changes = @()
-while ($null -ne ($record = Invoke-Msi $view "Fetch")) {
-    $language = Invoke-Msi $record "StringData" @(3) "GetProperty"
-    if ([string]::IsNullOrEmpty($language) -or $KeptLanguages -ccontains $language) { continue }
-    $changes += [pscustomobject]@{
-        Key = Invoke-Msi $record "StringData" @(1) "GetProperty"
-        Name = Invoke-Msi $record "StringData" @(2) "GetProperty"
-        Language = $language
-    }
-}
-Invoke-Msi $view "Close" | Out-Null
+$installer = $null
+$database = $null
+$view = $null
+$record = $null
+$update = $null
+$params = $null
+$changes = [Collections.Generic.List[object]]::new()
 
-foreach ($change in $changes) {
-    if ($change.Key -notmatch '^[A-Za-z0-9_.]+$') {
-        throw "Unexpected File table key: $($change.Key)"
+try {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = Invoke-Msi $installer "OpenDatabase" @([IO.Path]::GetFullPath($MsiPath), 1)
+    $view = Invoke-Msi $database "OpenView" @('SELECT `File`, `FileName`, `Language` FROM `File`')
+    Invoke-Msi $view "Execute" | Out-Null
+    while ($null -ne ($record = Invoke-Msi $view "Fetch")) {
+        try {
+            $language = Invoke-Msi $record "StringData" @(3) "GetProperty"
+            if ([string]::IsNullOrEmpty($language) -or $KeptLanguages -ccontains $language) { continue }
+            $changes.Add([pscustomobject]@{
+                Key = Invoke-Msi $record "StringData" @(1) "GetProperty"
+                Name = Invoke-Msi $record "StringData" @(2) "GetProperty"
+                Language = $language
+            })
+        }
+        finally {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
+            $record = $null
+        }
     }
-    $update = Invoke-Msi $database "OpenView" @("UPDATE ``File`` SET ``Language`` = '0' WHERE ``File`` = '$($change.Key)'")
-    Invoke-Msi $update "Execute" | Out-Null
-    Invoke-Msi $update "Close" | Out-Null
-    Write-Output "File language '$($change.Language)' set to 0 (neutral): $($change.Name)"
+    Invoke-Msi $view "Close" | Out-Null
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    $view = $null
+
+    if ($changes.Count -gt 0) {
+        $update = Invoke-Msi $database "OpenView" @('UPDATE `File` SET `Language` = ? WHERE `File` = ?')
+        $params = Invoke-Msi $installer "CreateRecord" @(2)
+        Invoke-Msi $params "StringData" @(1, "0") "SetProperty" | Out-Null
+        foreach ($change in $changes) {
+            if ($change.Key -notmatch '^[A-Za-z0-9_.]+$') {
+                throw "Unexpected File table key: $($change.Key)"
+            }
+            Invoke-Msi $params "StringData" @(2, $change.Key) "SetProperty" | Out-Null
+            Invoke-Msi $update "Execute" @($params) | Out-Null
+            Invoke-Msi $update "Close" | Out-Null
+            Write-Output "File language '$($change.Language)' set to 0 (neutral): $($change.Name)"
+        }
+        Invoke-Msi $database "Commit" | Out-Null
+    }
 }
-Invoke-Msi $database "Commit" | Out-Null
-foreach ($object in @($view, $database, $installer)) {
-    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($object)
+finally {
+    foreach ($object in @($record, $params, $update, $view, $database, $installer)) {
+        if ($null -ne $object) {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($object)
+        }
+    }
 }
 Write-Output "Normalized $($changes.Count) file language value(s) in $MsiPath."

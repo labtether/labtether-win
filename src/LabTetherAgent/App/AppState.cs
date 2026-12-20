@@ -47,6 +47,7 @@ public partial class AppState : IDisposable
     private readonly object _launchFilesGate = new();
     private readonly Func<string?> _findAgentBinary;
     private readonly Action<string> _killOrphanedAgents;
+    private readonly TimeSpan _startupPollDelay;
     private object LifecycleGate => AgentProcess.LifecycleGate;
 
     private AppState(AppStateLocation location) : this(AgentSettings.Load(location), new CredentialStore(location), new AgentProcess(location), new LocalApiClient(),
@@ -54,7 +55,7 @@ public partial class AppState : IDisposable
 
     internal AppState(AgentSettings settings, CredentialStore credentialStore, AgentProcess process,
         LocalApiClient apiClient, Func<string?> findAgentBinary, bool loadCredentials = false, bool monitorNetwork = false,
-        Action<string>? killOrphanedAgents = null)
+        Action<string>? killOrphanedAgents = null, TimeSpan? startupPollDelay = null)
     {
         Settings = settings;
         CredentialStore = credentialStore;
@@ -63,6 +64,9 @@ public partial class AppState : IDisposable
         ApiClient = apiClient;
         _findAgentBinary = findAgentBinary;
         _killOrphanedAgents = killOrphanedAgents ?? process.KillOrphanedAgents;
+        _startupPollDelay = startupPollDelay ?? TimeSpan.FromMilliseconds(1000);
+        if (_startupPollDelay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(startupPollDelay));
         ConnectionTester = new ConnectionTester();
 
         // Native-wrapper releases have their own version stream. The bundled
@@ -331,7 +335,7 @@ public partial class AppState : IDisposable
         bool completesEnrollment)
     {
         // Brief delay for the agent to start its HTTP server.
-        await Task.Delay(1000);
+        await Task.Delay(_startupPollDelay);
         Action notify;
         lock (LifecycleGate)
         {

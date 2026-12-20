@@ -61,27 +61,62 @@ jobs:
           [[ "$AGENT_TAG" == "$TAG" ]] || { echo "::error::agent_tag must equal tag"; exit 1; }
           [[ "$CONFIRM" == "$TAG" ]] || { echo "::error::confirm must repeat the tag"; exit 1; }
 
+      - name: Read runner image version
+        id: img
+        shell: bash
+        run: echo "version=${ImageOS:-ubuntu}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached ssign module
+        id: ssign-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/signer/libssign_pkcs11.so
+            ${{ runner.temp }}/signer/certum-code-signing-2021-ca.pem
+          key: ssign-pkcs11-${{ steps.img.outputs.version }}-${{ env.SSIGN_COMMIT }}-rust${{ env.SSIGN_RUST }}
+
       - name: Build the ssign PKCS#11 module from the reviewed commit
         id: build
         shell: bash
         run: |
           set -Eeuo pipefail
-          src="$RUNNER_TEMP/ssign-src"
-          git -c core.hooksPath=/dev/null clone --quiet --no-checkout https://github.com/Le-Syl21/ssign.git "$src"
-          git -C "$src" -c core.hooksPath=/dev/null checkout --quiet "$SSIGN_COMMIT"
-          [[ "$(git -C "$src" rev-parse HEAD)" == "$SSIGN_COMMIT" ]] || { echo "::error::ssign checkout is not the reviewed commit"; exit 1; }
-          rustup toolchain install "$SSIGN_RUST" --profile minimal --no-self-update
-          (cd "$src" && cargo "+$SSIGN_RUST" build --quiet --locked --release -p ssign-pkcs11)
           out="$RUNNER_TEMP/signer"
           mkdir -p "$out"
-          cp -- "$src/target/release/libssign_pkcs11.so" "$out/"
-          # The Certum intermediate, from the reviewed source, for the signature chain.
-          openssl x509 -inform der -in "$src/ssign-core/src/certs/ccsca2021.der" -out "$out/certum-code-signing-2021-ca.pem"
-          openssl x509 -in "$out/certum-code-signing-2021-ca.pem" -noout -subject | grep -Fq "CN=Certum Code Signing 2021 CA" \
+          if [[ "${{ steps.ssign-cache.outputs.cache-hit }}" != "true" ]]; then
+            src="$RUNNER_TEMP/ssign-src"
+            git -c core.hooksPath=/dev/null clone --quiet --filter=blob:none --no-checkout https://github.com/Le-Syl21/ssign.git "$src"
+            git -C "$src" -c core.hooksPath=/dev/null checkout --quiet "$SSIGN_COMMIT"
+            [[ "$(git -C "$src" rev-parse HEAD)" == "$SSIGN_COMMIT" ]] || { echo "::error::ssign checkout is not the reviewed commit"; exit 1; }
+            rustup toolchain install "$SSIGN_RUST" --profile minimal --no-self-update
+            (cd "$src" && cargo "+$SSIGN_RUST" build --quiet --locked --release -p ssign-pkcs11)
+            cp -- "$src/target/release/libssign_pkcs11.so" "$out/"
+            # The Certum intermediate, from the reviewed source, for the signature chain.
+            openssl x509 -inform der -in "$src/ssign-core/src/certs/ccsca2021.der" -out "$out/certum-code-signing-2021-ca.pem"
+          fi
+          grep -Fq "CN=Certum Code Signing 2021 CA" < <(openssl x509 -in "$out/certum-code-signing-2021-ca.pem" -noout -subject) \
             || { echo "::error::unexpected Certum intermediate"; exit 1; }
           hash="$(sha256sum < "$out/libssign_pkcs11.so" | awk '{print $1}')"
           echo "module sha256 $hash"
           echo "module_sha256=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached signing tool packages
+        id: deb-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/signer/debs
+          key: signer-debs-${{ steps.img.outputs.version }}-osslsigncode-libengine-pkcs11-openssl-zip
+
+      - name: Download GPG-verified signing tool packages
+        if: steps.deb-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          debs="$RUNNER_TEMP/signer/debs"
+          mkdir -p "$debs/partial"
+          sudo apt-get update -qq
+          sudo apt-get install -y -d -qq --no-install-recommends -o Dir::Cache::archives="$debs" osslsigncode libengine-pkcs11-openssl zip >/dev/null
+          sudo find "$debs" -maxdepth 1 -type f -name '*.deb' -exec chown "$(id -u):$(id -g)" {} +
+          sudo rm -rf "$debs/partial" "$debs/lock"
 
       - name: Keep the module for this run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -90,6 +125,7 @@ jobs:
           path: ${{ runner.temp }}/signer/
           if-no-files-found: error
           retention-days: 1
+          compression-level: 0
 
   prepare:
     # Step 1: the unsigned archive, as unsigned-release-build.yml makes it.
@@ -120,10 +156,13 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27.3"
+          cache-dependency-path: agent/go.sum
 
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      - name: Cache WiX packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          dotnet-version: "10.0.403"
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-wix-${{ hashFiles('wrapper/installer/LabTetherAgent.Installer.wixproj') }}
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
@@ -143,7 +182,8 @@ jobs:
           $env:TEMP = $short; $env:TMP = $short
           $log = Join-Path $env:RUNNER_TEMP "prepare.log"
           & "$env:GITHUB_WORKSPACE\wrapper\scripts\release\prepare-unsigned-windows-release.ps1" `
-            -Tag $env:TAG -AgentRepo "$env:GITHUB_WORKSPACE\agent" -OutputDirectory "$env:RUNNER_TEMP\win-unsigned" |
+            -Tag $env:TAG -AgentRepo "$env:GITHUB_WORKSPACE\agent" -OutputDirectory "$env:RUNNER_TEMP\win-unsigned" `
+            -ZipCompressionLevel Fastest |
             Tee-Object -FilePath $log
           if (-not (Select-String -LiteralPath $log -SimpleMatch "Unsigned Windows release preparation passed." -Quiet)) {
             throw "The prepare script did not report success."
@@ -201,18 +241,17 @@ jobs:
           path: agent
           persist-credentials: false
 
-      - name: Install osslsigncode and the PKCS#11 engine
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends osslsigncode libengine-pkcs11-openssl zip >/dev/null
-          osslsigncode --version 2>&1 | head -1
-
       - name: Get the module and the unsigned archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/in
+
+      - name: Install osslsigncode and the PKCS#11 engine
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo dpkg -i "$RUNNER_TEMP"/in/signer/debs/*.deb >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq --no-install-recommends osslsigncode libengine-pkcs11-openssl zip >/dev/null; }
+          osslsigncode --version 2>&1 | head -1
 
       - name: Sign the archive
         shell: bash
@@ -261,9 +300,11 @@ jobs:
           path: agent
           persist-credentials: false
 
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      - name: Cache WiX packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          dotnet-version: "10.0.403"
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-wix-${{ hashFiles('wrapper/installer/LabTetherAgent.Installer.wixproj') }}
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
@@ -345,17 +386,29 @@ jobs:
           path: agent
           persist-credentials: false
 
+      - name: Get the signer module
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signer
+          path: ${{ runner.temp }}/in/signer
+
       - name: Install osslsigncode and the PKCS#11 engine
         shell: bash
         run: |
           set -Eeuo pipefail
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends osslsigncode libengine-pkcs11-openssl zip >/dev/null
+          sudo dpkg -i "$RUNNER_TEMP"/in/signer/debs/*.deb >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq --no-install-recommends osslsigncode libengine-pkcs11-openssl zip >/dev/null; }
 
-      - name: Get the module, the signed archive and the unsigned MSI
+      - name: Get the signed archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: ${{ runner.temp }}/in
+          name: signed-archive
+          path: ${{ runner.temp }}/in/signed-archive
+
+      - name: Get the unsigned MSI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-msi
+          path: ${{ runner.temp }}/in/unsigned-msi
 
       - name: Sign the MSI
         shell: bash
@@ -404,13 +457,6 @@ jobs:
           ref: refs/tags/${{ inputs.agent_tag }}
           path: agent
           persist-credentials: false
-
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        with:
-          dotnet-version: "10.0.403"
-
-      - name: Add msbuild to PATH
-        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
 
       - name: Get the four release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -468,17 +514,29 @@ jobs:
           path: agent
           persist-credentials: false
 
+      - name: Get the signer module
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signer
+          path: ${{ runner.temp }}/in/signer
+
       - name: Install osslsigncode
         shell: bash
         run: |
           set -Eeuo pipefail
-          sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends osslsigncode >/dev/null
+          sudo dpkg -i "$RUNNER_TEMP"/in/signer/debs/*.deb >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -f -qq --no-install-recommends osslsigncode >/dev/null; }
 
-      - name: Get the assets and the Windows proof
+      - name: Get the release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: ${{ runner.temp }}/in
+          name: release-assets
+          path: ${{ runner.temp }}/in/release-assets
+
+      - name: Get the Windows proof
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-proof
+          path: ${{ runner.temp }}/in/windows-proof
 
       - name: Create and check the draft release
         shell: bash
