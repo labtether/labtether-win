@@ -10,6 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot "windows-release-policy.ps1")
+. (Join-Path $PSScriptRoot "..\msi-tools.ps1")
 . (Join-Path $PSScriptRoot "..\runtime-probe.ps1")
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -196,7 +197,9 @@ $WorkRoot = Join-Path ([IO.Path]::GetTempPath()) "labtether-win-prepare-$([Guid]
 Assert-ExternalPath $WorkRoot
 Protect-PrivateDirectory $WorkRoot
 
+$Sha256 = $null
 try {
+    $Sha256 = [Security.Cryptography.SHA256]::Create()
     $WrapperArchive = Join-Path $WorkRoot "wrapper-source.zip"
     $AgentArchive = Join-Path $WorkRoot "agent-source.zip"
     $WrapperSource = Join-Path $WorkRoot "wrapper-source"
@@ -215,14 +218,14 @@ try {
     Assert-ExitCode "Archive agent source"
     $ExpectedWrapperFiles = @(Invoke-GitNulList $RepoRoot "ls-files -z" | Where-Object { $_ -cne "CLAUDE.md" })
     $ExpectedAgentFiles = @(Invoke-GitNulList $AgentRepo "ls-files -z" | Where-Object { $_ -cne "CLAUDE.md" })
-    $WrapperArchiveHash = (Get-FileHash -LiteralPath $WrapperArchive -Algorithm SHA256).Hash
-    $AgentArchiveHash = (Get-FileHash -LiteralPath $AgentArchive -Algorithm SHA256).Hash
+    $WrapperArchiveHash = Get-MsiFileSha256 $WrapperArchive $Sha256
+    $AgentArchiveHash = Get-MsiFileSha256 $AgentArchive $Sha256
     Assert-SafeZipArchive $WrapperArchive $WrapperSource $ExpectedWrapperFiles
     Assert-SafeZipArchive $AgentArchive $AgentSource $ExpectedAgentFiles
     [IO.Compression.ZipFile]::ExtractToDirectory($WrapperArchive, $WrapperSource)
     [IO.Compression.ZipFile]::ExtractToDirectory($AgentArchive, $AgentSource)
-    if ((Get-FileHash -LiteralPath $WrapperArchive -Algorithm SHA256).Hash -ne $WrapperArchiveHash -or
-        (Get-FileHash -LiteralPath $AgentArchive -Algorithm SHA256).Hash -ne $AgentArchiveHash) {
+    if ((Get-MsiFileSha256 $WrapperArchive $Sha256) -cne $WrapperArchiveHash -or
+        (Get-MsiFileSha256 $AgentArchive $Sha256) -cne $AgentArchiveHash) {
         throw "A release source archive changed between validation and extraction"
     }
     Assert-ExpandedZipMatchesArchive $WrapperArchive $WrapperSource
@@ -231,43 +234,59 @@ try {
     $AssetDirectory = Join-Path $WrapperSource "src\LabTetherAgent\Assets"
     [IO.Directory]::CreateDirectory($AssetDirectory) | Out-Null
     $ChildPath = Join-Path $AssetDirectory "labtether-agent.exe"
-    $PriorGoEnvironment = [ordered]@{
-        CGO_ENABLED = $env:CGO_ENABLED
-        GOOS = $env:GOOS
-        GOARCH = $env:GOARCH
-        GOWORK = $env:GOWORK
-    }
+    $GoProcess = $null
+    $GoBuildVerified = $false
     try {
-        $env:CGO_ENABLED = "0"
-        $env:GOOS = "windows"
-        $env:GOARCH = "amd64"
-        $env:GOWORK = "off"
-        Push-Location $AgentSource
-        try {
-            & go build -trimpath "-ldflags=-s -w -X main.version=$Tag" -o $ChildPath .\cmd\labtether-agent
-            Assert-ExitCode "Build bundled agent core"
+        $GoExecutable = (Get-Command go.exe -ErrorAction Stop).Source
+        $GoStartInfo = [Diagnostics.ProcessStartInfo]::new()
+        $GoStartInfo.FileName = $GoExecutable
+        $GoStartInfo.Arguments = "build -trimpath `"-ldflags=-s -w -X main.version=$Tag`" -o `"$ChildPath`" .\cmd\labtether-agent"
+        $GoStartInfo.WorkingDirectory = $AgentSource
+        $GoStartInfo.UseShellExecute = $false
+        $GoStartInfo.EnvironmentVariables["CGO_ENABLED"] = "0"
+        $GoStartInfo.EnvironmentVariables["GOOS"] = "windows"
+        $GoStartInfo.EnvironmentVariables["GOARCH"] = "amd64"
+        $GoStartInfo.EnvironmentVariables["GOWORK"] = "off"
+        $GoProcess = [Diagnostics.Process]::new()
+        $GoProcess.StartInfo = $GoStartInfo
+        if (-not $GoProcess.Start()) {
+            throw "Build bundled agent core could not be started"
         }
-        finally {
-            Pop-Location
+
+        Set-RepositoryMSBuildSdkPath $WrapperSource
+        $MsBuild = Resolve-MSBuild
+        $TestProject = Join-Path $WrapperSource "tests\LabTetherAgent.Tests\LabTetherAgent.Tests.csproj"
+        & $MsBuild $TestProject -t:Restore -p:Platform=x64 -p:Configuration=Release -p:RuntimeIdentifiers=win-x64 -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -nologo -verbosity:minimal
+        Assert-ExitCode "Restore release test packages"
+
+        $GoProcess.WaitForExit()
+        $GoExitCode = $null
+        try { $GoExitCode = $GoProcess.ExitCode } catch { $GoExitCode = $null }
+        if ($null -eq $GoExitCode) {
+            throw "Build bundled agent core did not report an exit code; treating it as failed"
         }
+        if ($GoExitCode -ne 0) {
+            throw "Build bundled agent core failed with exit code $GoExitCode"
+        }
+        $GoBuildVerified = $true
     }
     finally {
-        foreach ($Name in $PriorGoEnvironment.Keys) {
-            $Prior = $PriorGoEnvironment[$Name]
-            if ($null -eq $Prior) {
-                Remove-Item "Env:$Name" -ErrorAction SilentlyContinue
+        if ($null -ne $GoProcess) {
+            if (-not $GoBuildVerified) {
+                try {
+                    if (-not $GoProcess.HasExited -and -not $GoProcess.WaitForExit(120000)) {
+                        Stop-Process -Id $GoProcess.Id -Force -ErrorAction SilentlyContinue
+                        $GoProcess.WaitForExit()
+                    }
+                }
+                catch { }
             }
-            else {
-                Set-Item "Env:$Name" $Prior
-            }
+            $GoProcess.Dispose()
         }
     }
     Set-Content -LiteralPath (Join-Path $AssetDirectory "AGENT_VERSION") -Value $Tag -Encoding ASCII
 
-    Set-RepositoryMSBuildSdkPath $WrapperSource
-    $MsBuild = Resolve-MSBuild
-    $TestProject = Join-Path $WrapperSource "tests\LabTetherAgent.Tests\LabTetherAgent.Tests.csproj"
-    & $MsBuild $TestProject -restore -t:Build -p:Platform=x64 -p:Configuration=Release -p:RuntimeIdentifiers=win-x64 -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:RequireBundledAgent=true -nologo -verbosity:minimal
+    & $MsBuild $TestProject -t:Build -p:Platform=x64 -p:Configuration=Release -p:RuntimeIdentifiers=win-x64 -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:RequireBundledAgent=true -nologo -verbosity:minimal
     Assert-ExitCode "Build release tests"
     & dotnet test --no-build --no-restore $TestProject -p:Platform=x64 -c Release
     Assert-ExitCode "Run release tests"
@@ -335,7 +354,7 @@ try {
         $PublishedFileRecords += [pscustomobject][ordered]@{
             path = $PublishedFile.FullName.Substring($PublishPrefix.Length).Replace('\', '/')
             size = $PublishedFile.Length
-            sha256 = (Get-FileHash -LiteralPath $PublishedFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            sha256 = Get-MsiFileSha256 $PublishedFile.FullName $Sha256
         }
     }
     $NormalizedAuthoredPayloads = @($AuthoredPayloads | ForEach-Object { $_.Replace('\', '/') })
@@ -400,14 +419,14 @@ try {
     $UnsignedVerifyRoot = Join-Path $WorkRoot "unsigned-verification"
     [IO.Directory]::CreateDirectory($UnsignedVerifyRoot) | Out-Null
     $ExpectedUnsignedFiles = @($PublishedFileRecords | ForEach-Object { $_.path }) + @("release-provenance.json")
-    $UnsignedArchiveHash = (Get-FileHash -LiteralPath $TemporaryArchive -Algorithm SHA256).Hash
+    $UnsignedArchiveHash = Get-MsiFileSha256 $TemporaryArchive $Sha256
     Assert-SafeZipArchive $TemporaryArchive $UnsignedVerifyRoot $ExpectedUnsignedFiles
     [IO.Compression.ZipFile]::ExtractToDirectory($TemporaryArchive, $UnsignedVerifyRoot)
-    if ((Get-FileHash -LiteralPath $TemporaryArchive -Algorithm SHA256).Hash -ne $UnsignedArchiveHash) {
+    if ((Get-MsiFileSha256 $TemporaryArchive $Sha256) -cne $UnsignedArchiveHash) {
         throw "Unsigned release archive changed between validation and re-extraction"
     }
     $ProvenanceSize = (Get-Item -LiteralPath $ProvenancePath).Length
-    $ProvenanceHash = (Get-FileHash -LiteralPath $ProvenancePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $ProvenanceHash = Get-MsiFileSha256 $ProvenancePath $Sha256
     $VerifyPrefix = [IO.Path]::GetFullPath($UnsignedVerifyRoot).TrimEnd('\') + '\'
     $VerifiedItems = @(Get-ChildItem -LiteralPath $UnsignedVerifyRoot -Recurse -Force)
     if (@($VerifiedItems | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -ne 0) {
@@ -432,7 +451,7 @@ try {
         }
         $Expected = $ExpectedRecords[$RelativePath]
         if ($VerifiedFile.Length -ne $Expected.Size -or
-            (Get-FileHash -LiteralPath $VerifiedFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Expected.Hash) {
+            (Get-MsiFileSha256 $VerifiedFile.FullName $Sha256) -cne $Expected.Hash) {
             throw "Re-extracted unsigned payload differs from its source provenance"
         }
     }
@@ -449,10 +468,27 @@ try {
     if (@(Get-ChildItem -LiteralPath $OutputDirectory -File -Force).Count -ne 1) {
         throw "Unsigned preparation output contains unexpected files"
     }
+    $FinalArchiveHash = if ([string]::Equals(
+        [IO.Path]::GetPathRoot($TemporaryArchive),
+        [IO.Path]::GetPathRoot($FinalArchive),
+        [StringComparison]::OrdinalIgnoreCase
+    )) {
+        $UnsignedArchiveHash
+    }
+    else {
+        $MovedHash = Get-MsiFileSha256 $FinalArchive $Sha256
+        if ($MovedHash -cne $UnsignedArchiveHash) {
+            throw "Unsigned release archive changed during placement in output directory"
+        }
+        $MovedHash
+    }
     "Unsigned Windows release preparation passed. Transfer only the unsigned archive to the Mac signing lane."
-    "archive_sha256=$((Get-FileHash -LiteralPath $FinalArchive -Algorithm SHA256).Hash.ToLowerInvariant())"
+    "archive_sha256=$FinalArchiveHash"
 }
 finally {
+    if ($null -ne $Sha256) {
+        $Sha256.Dispose()
+    }
     if (Test-Path -LiteralPath $WorkRoot) {
         Assert-ExternalPath $WorkRoot
         Remove-Item -LiteralPath $WorkRoot -Recurse -Force

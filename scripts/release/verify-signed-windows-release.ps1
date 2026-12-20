@@ -77,13 +77,24 @@ function Protect-PrivateDirectory([string]$Path) {
     }
 }
 
-function Assert-ReleaseChecksum([string]$Directory, [string]$AssetName) {
+function Assert-ReleaseChecksum([string]$Directory, [string]$AssetName, [Security.Cryptography.SHA256]$Sha256 = $null) {
     $ChecksumText = Get-Content -LiteralPath (Join-Path $Directory "$AssetName.sha256") -Raw
     $ChecksumMatch = [regex]::Match($ChecksumText, "\A([0-9A-Fa-f]{64})  $([regex]::Escape($AssetName))\r?\n?\z")
     if (-not $ChecksumMatch.Success) {
         throw "Release checksum asset for $AssetName has an invalid format"
     }
-    $AssetHash = (Get-FileHash -LiteralPath (Join-Path $Directory $AssetName) -Algorithm SHA256).Hash.ToLowerInvariant()
+    $OwnsSha256 = $null -eq $Sha256
+    if ($OwnsSha256) {
+        $Sha256 = [Security.Cryptography.SHA256]::Create()
+    }
+    try {
+        $AssetHash = Get-MsiFileSha256 (Join-Path $Directory $AssetName) $Sha256
+    }
+    finally {
+        if ($OwnsSha256) {
+            $Sha256.Dispose()
+        }
+    }
     if ($AssetHash -ne $ChecksumMatch.Groups[1].Value.ToLowerInvariant()) {
         throw "Release checksum mismatch for $AssetName"
     }
@@ -166,7 +177,9 @@ $WorkRoot = Join-Path ([IO.Path]::GetTempPath()) "labtether-win-verify-$([Guid]:
 Assert-ExternalPath $WorkRoot
 Protect-PrivateDirectory $WorkRoot
 
+$Sha256 = $null
 try {
+    $Sha256 = [Security.Cryptography.SHA256]::Create()
     Assert-SafeZipArchive $ArchivePath $WorkRoot
     $Provenance = Read-ZipJsonEntry $ArchivePath "release-provenance.json" 16777216
     if ($Provenance.schema_version -ne 1 -or
@@ -256,7 +269,7 @@ try {
         }
     }
     [IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $WorkRoot)
-    if ((Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ArchiveHash) {
+    if ((Get-MsiFileSha256 $ArchivePath $Sha256) -cne $ArchiveHash) {
         throw "Release archive changed between validation and extraction"
     }
     $ExtractedItems = @(Get-ChildItem -LiteralPath $WorkRoot -Recurse -Force)
@@ -296,7 +309,7 @@ try {
         }
         $Payload = Join-Path $WorkRoot $Path
         if ((Get-Item -LiteralPath $Payload).Length -ne [long]$Record.size -or
-            (Get-FileHash -LiteralPath $Payload -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$Record.sha256) {
+            (Get-MsiFileSha256 $Payload $Sha256) -cne [string]$Record.sha256) {
             throw "A non-authored release file differs from unsigned provenance"
         }
     }
@@ -309,7 +322,7 @@ try {
         if (-not (Test-Path -LiteralPath $Payload -PathType Leaf)) {
             throw "Release archive is missing a required signed payload"
         }
-        $ActualPayloadHash = (Get-FileHash -LiteralPath $Payload -Algorithm SHA256).Hash.ToLowerInvariant()
+        $ActualPayloadHash = Get-MsiFileSha256 $Payload $Sha256
         if ((Get-Item -LiteralPath $Payload).Length -ne [long]$SignedRecord.size -or
             $ActualPayloadHash -cne [string]$SignedRecord.sha256) {
             throw "Signed payload size or checksum differs from its manifest"
@@ -342,7 +355,7 @@ try {
     $MsiHash = $null
     if ($HasMsi) {
         $MsiPath = Join-Path $AssetsDirectory $MsiName
-        $MsiHash = Assert-ReleaseChecksum $AssetsDirectory $MsiName
+        $MsiHash = Assert-ReleaseChecksum $AssetsDirectory $MsiName $Sha256
         $MsiSignature = Get-AuthenticodeSignature -LiteralPath $MsiPath
         if ($MsiSignature.Status -ne [Management.Automation.SignatureStatus]::Valid -or
             $null -eq $MsiSignature.SignerCertificate -or
@@ -363,7 +376,7 @@ try {
         finally {
             Remove-Item -LiteralPath $MsiWorkRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
-        if ((Get-FileHash -LiteralPath $MsiPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $MsiHash) {
+        if ((Get-MsiFileSha256 $MsiPath $Sha256) -cne $MsiHash) {
             throw "Release MSI changed during verification"
         }
     }
@@ -409,6 +422,9 @@ try {
     }
 }
 finally {
+    if ($null -ne $Sha256) {
+        $Sha256.Dispose()
+    }
     if (Test-Path -LiteralPath $WorkRoot) {
         Assert-ExternalPath $WorkRoot
         Remove-Item -LiteralPath $WorkRoot -Recurse -Force
