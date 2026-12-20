@@ -242,7 +242,7 @@ jobs:
       # (Release.yml uses the same pattern for tag source verification.)
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
       - name: Restore and build
-        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -restore -t:Build -m -p:UseSharedCompilation=true -p:Platform=x64 -p:Configuration=Debug -p:RuntimeIdentifiers=win-x64 -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:SelfContained=false -p:WindowsAppSDKSelfContained=false -p:DisableXbfGeneration=true -p:RequireBundledAgent=true
+        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -restore -t:Build -m -p:UseSharedCompilation=true -p:Platform=x64 -p:Configuration=Debug -p:RuntimeIdentifiers=win-x64 -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:RequireBundledAgent=true
       - name: Test
         run: dotnet test --no-build --no-restore tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -p:Platform=x64 -c Debug
       - name: Validate bundled child in build output
