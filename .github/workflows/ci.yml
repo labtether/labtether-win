@@ -146,10 +146,19 @@ jobs:
     if: github.event_name != 'push' && needs.qa-plan.result == 'success' && needs.qa-plan.outputs.native_build != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      cache-key: ${{ steps.agent-cache-key.outputs.key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compute LF-normalized bundled agent cache key
+        id: agent-cache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(tr -d '\r' < scripts/build-bundled-agent.sh | sha256sum | awk '{print $1}')"
+          echo "key=bundled-agent-windows-amd64-go${GO_VERSION}-${AGENT_CORE_REF}-${AGENT_CORE_VERSION}-${sha}" >> "${GITHUB_OUTPUT}"
       - name: Restore cached bundled Go agent
         id: agent-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -157,7 +166,7 @@ jobs:
           path: |
             src/LabTetherAgent/Assets/labtether-agent.exe
             src/LabTetherAgent/Assets/AGENT_VERSION
-          key: bundled-agent-windows-amd64-go${{ env.GO_VERSION }}-${{ env.AGENT_CORE_REF }}-${{ env.AGENT_CORE_VERSION }}-${{ hashFiles('scripts/build-bundled-agent.sh') }}
+          key: ${{ steps.agent-cache-key.outputs.key }}
           enableCrossOsArchive: true
       - name: Check out bundled agent core
         if: steps.agent-cache.outputs.cache-hit != 'true'
@@ -209,7 +218,7 @@ jobs:
           path: |
             src/LabTetherAgent/Assets/labtether-agent.exe
             src/LabTetherAgent/Assets/AGENT_VERSION
-          key: bundled-agent-windows-amd64-go${{ env.GO_VERSION }}-${{ env.AGENT_CORE_REF }}-${{ env.AGENT_CORE_VERSION }}-${{ hashFiles('scripts/build-bundled-agent.sh') }}
+          key: ${{ needs.bundled-agent.outputs.cache-key }}
           enableCrossOsArchive: true
       - name: Require cached bundled Go agent
         if: steps.agent-cache.outputs.cache-hit != 'true'
@@ -277,7 +286,7 @@ jobs:
           path: |
             src/LabTetherAgent/Assets/labtether-agent.exe
             src/LabTetherAgent/Assets/AGENT_VERSION
-          key: bundled-agent-windows-amd64-go${{ env.GO_VERSION }}-${{ env.AGENT_CORE_REF }}-${{ env.AGENT_CORE_VERSION }}-${{ hashFiles('scripts/build-bundled-agent.sh') }}
+          key: ${{ needs.bundled-agent.outputs.cache-key }}
           enableCrossOsArchive: true
       - name: Require cached bundled Go agent
         if: steps.agent-cache.outputs.cache-hit != 'true'
