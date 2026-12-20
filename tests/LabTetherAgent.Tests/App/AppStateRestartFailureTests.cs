@@ -17,17 +17,16 @@ public class AppStateRestartFailureTests
         var root = Path.Combine(Path.GetTempPath(), "LabTetherAgentTests", Guid.NewGuid().ToString("N"));
         var location = AppStateLocation.ForDirectory(Path.Combine(root, "state"));
         location.EnsureDirectory();
-        var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-            "WindowsPowerShell", "v1.0", "powershell.exe");
+        var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
         Assert.True(File.Exists(shell));
 
         var launches = 0;
         var process = new AgentProcess(info =>
         {
-            info.ArgumentList.Add("-NoProfile");
-            info.ArgumentList.Add("-NonInteractive");
-            info.ArgumentList.Add("-Command");
-            info.ArgumentList.Add("exit 7");
+            info.ArgumentList.Add("/d");
+            info.ArgumentList.Add("/s");
+            info.ArgumentList.Add("/c");
+            info.ArgumentList.Add("exit /b 7");
             return new System.Diagnostics.Process { StartInfo = info };
         });
         var reported = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -38,7 +37,7 @@ public class AppStateRestartFailureTests
             () => Interlocked.Increment(ref launches) == 1
                 ? shell
                 : throw new IOException("simulated relaunch failure"),
-            // Never enumerate or kill unrelated PowerShell processes.
+            // Never enumerate or kill unrelated cmd.exe processes.
             killOrphanedAgents: _ => { });
         try
         {

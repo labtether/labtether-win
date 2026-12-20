@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace LabTetherAgent.Tests.Process;
 
@@ -17,6 +18,7 @@ internal sealed class StandInHub : IDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _firstHeartbeat = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<string> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public StandInHub(int firstPort, int lastPort)
@@ -29,6 +31,7 @@ internal sealed class StandInHub : IDisposable
 
     public int Port { get; }
     public Task Connected => _connected.Task;
+    public Task FirstHeartbeat => _firstHeartbeat.Task;
     public Task<string> Ended => _ended.Task;
 
     /// <summary>The first loopback port in the range that nothing listens on.</summary>
@@ -77,6 +80,8 @@ internal sealed class StandInHub : IDisposable
         using var socket = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions { IsServer = true });
         _connected.TrySetResult();
         var buffer = new byte[64 * 1024];
+        using var message = new MemoryStream();
+        var messageTooLarge = false;
         try
         {
             while (true)
@@ -84,14 +89,51 @@ internal sealed class StandInHub : IDisposable
                 var received = await socket.ReceiveAsync(buffer, _stop.Token);
                 if (received.MessageType == WebSocketMessageType.Close)
                 {
+                    _firstHeartbeat.TrySetException(new IOException("connection closed before first heartbeat"));
                     _ended.TrySetResult($"close frame {(int?)socket.CloseStatus} {socket.CloseStatusDescription}".Trim());
                     return;
+                }
+                if (received.MessageType != WebSocketMessageType.Text || _firstHeartbeat.Task.IsCompleted)
+                    continue;
+                if (!messageTooLarge)
+                {
+                    if (message.Length + received.Count <= 1024 * 1024)
+                        message.Write(buffer, 0, received.Count);
+                    else
+                        messageTooLarge = true;
+                }
+                if (received.EndOfMessage)
+                {
+                    if (!messageTooLarge && IsHeartbeat(message.GetBuffer(), (int)message.Length))
+                        _firstHeartbeat.TrySetResult();
+                    message.SetLength(0);
+                    messageTooLarge = false;
                 }
             }
         }
         catch (Exception ex) when (ex is WebSocketException or IOException or OperationCanceledException)
         {
+            if (_stop.IsCancellationRequested)
+                _firstHeartbeat.TrySetCanceled();
+            else
+                _firstHeartbeat.TrySetException(new IOException("connection dropped before first heartbeat", ex));
             _ended.TrySetResult("connection dropped without a close frame");
+        }
+    }
+
+    private static bool IsHeartbeat(byte[] buffer, int length)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(buffer.AsMemory(0, length));
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("type", out var type) &&
+                type.ValueKind == JsonValueKind.String &&
+                type.GetString() == "heartbeat";
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -119,6 +161,7 @@ internal sealed class StandInHub : IDisposable
     {
         _stop.Cancel();
         _listener.Stop();
+        _firstHeartbeat.TrySetCanceled();
         _ended.TrySetResult("stand-in Hub stopped first");
     }
 }

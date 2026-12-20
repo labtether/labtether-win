@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag,
     [Parameter(Mandatory)][string]$AgentRepo,
-    [Parameter(Mandatory)][string]$OutputDirectory
+    [Parameter(Mandatory)][string]$OutputDirectory,
+    [ValidateSet("Optimal", "Fastest", "NoCompression")][string]$ZipCompressionLevel = "Optimal"
 )
 
 Set-StrictMode -Version Latest
@@ -208,9 +209,9 @@ try {
     # Assert-TrackedSourcePolicy has already proven CLAUDE.md is the canonical
     # link to AGENTS.md. Keep that link out of the source archives: a zip stores
     # it as a symlink entry, which the archive safety check correctly rejects.
-    & git -C $RepoRoot archive --format=zip "--output=$WrapperArchive" $Tag -- . ':(exclude)CLAUDE.md'
+    & git -C $RepoRoot archive --format=zip -0 "--output=$WrapperArchive" $Tag -- . ':(exclude)CLAUDE.md'
     Assert-ExitCode "Archive wrapper source"
-    & git -C $AgentRepo archive --format=zip "--output=$AgentArchive" $Tag -- . ':(exclude)CLAUDE.md'
+    & git -C $AgentRepo archive --format=zip -0 "--output=$AgentArchive" $Tag -- . ':(exclude)CLAUDE.md'
     Assert-ExitCode "Archive agent source"
     $ExpectedWrapperFiles = @(Invoke-GitNulList $RepoRoot "ls-files -z" | Where-Object { $_ -cne "CLAUDE.md" })
     $ExpectedAgentFiles = @(Invoke-GitNulList $AgentRepo "ls-files -z" | Where-Object { $_ -cne "CLAUDE.md" })
@@ -290,6 +291,30 @@ try {
             throw "Unsigned preparation unexpectedly produced a signed LabTether-authored file"
         }
     }
+    foreach ($WrapperRelative in @("LabTetherAgent.exe", "LabTetherAgent.dll")) {
+        $VersionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $PublishRoot $WrapperRelative))
+        if ($VersionInfo.FileVersion -ne $Versions.Binary -or $VersionInfo.ProductVersion -ne $Versions.Product) {
+            throw "Published wrapper '$WrapperRelative' version mismatch"
+        }
+    }
+    if ([Reflection.AssemblyName]::GetAssemblyName((Join-Path $PublishRoot "LabTetherAgent.dll")).Version.ToString() -ne $Versions.Binary) {
+        throw "Published wrapper assembly version mismatch"
+    }
+    $MakePri = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter makepri.exe -File -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\x64\\makepri\.exe$' } | Sort-Object FullName -Descending | Select-Object -First 1
+    if ($null -eq $MakePri) {
+        throw "makepri.exe was not found for x64; cannot validate the unpackaged application PRI"
+    }
+    $PriDumpPath = Join-Path $WorkRoot "published-pri.xml"
+    & $MakePri.FullName dump /if (Join-Path $PublishRoot "LabTetherAgent.pri") /of $PriDumpPath /o | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $PriDumpPath -PathType Leaf)) {
+        throw "Unable to inspect the published application PRI"
+    }
+    [xml]$PriDump = Get-Content -LiteralPath $PriDumpPath -Raw
+    $PrimaryMap = $PriDump.SelectSingleNode("//ResourceMap[@primary='true']")
+    if ($null -eq $PrimaryMap -or $PrimaryMap.name -ne "Application" -or $null -ne $PriDump.SelectSingleNode("//ResourceMap[@name='LabTetherAgent']")) {
+        throw "Published application PRI must use primary ResourceMap 'Application' without 'LabTetherAgent'"
+    }
     $PublishedVersion = (Get-Content -LiteralPath (Join-Path $PublishRoot "AGENT_VERSION") -Raw).Trim()
     if ($PublishedVersion -ne $Tag) {
         throw "Published child version does not match the release tag"
@@ -342,8 +367,9 @@ try {
     $Provenance | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $ProvenancePath -Encoding UTF8
 
     $TemporaryArchive = Join-Path $WorkRoot $UnsignedArchiveName
+    $ArchiveCompression = [IO.Compression.CompressionLevel]$ZipCompressionLevel
     function Add-ReleaseArchiveFile([IO.Compression.ZipArchive]$Archive, [string]$EntryName, [string]$SourcePath) {
-        $Entry = $Archive.CreateEntry($EntryName, [IO.Compression.CompressionLevel]::Optimal)
+        $Entry = $Archive.CreateEntry($EntryName, $ArchiveCompression)
         $EntryStream = $Entry.Open()
         $SourceStream = [IO.File]::Open($SourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {

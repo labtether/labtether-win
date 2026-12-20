@@ -18,8 +18,7 @@ public class AppStateHubCaStartTests
         var root = Path.Combine(Path.GetTempPath(), "LabTetherAgentTests", Guid.NewGuid().ToString("N"));
         var location = AppStateLocation.ForDirectory(Path.Combine(root, "state"));
         location.EnsureDirectory();
-        var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-            "WindowsPowerShell", "v1.0", "powershell.exe");
+        var shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
         Assert.True(File.Exists(shell));
 
         var launched = new TaskCompletionSource<Dictionary<string, string?>>(
@@ -27,10 +26,10 @@ public class AppStateHubCaStartTests
         var process = new AgentProcess(info =>
         {
             launched.TrySetResult(new Dictionary<string, string?>(info.Environment));
-            info.ArgumentList.Add("-NoProfile");
-            info.ArgumentList.Add("-NonInteractive");
-            info.ArgumentList.Add("-Command");
-            info.ArgumentList.Add("exit 0");
+            info.ArgumentList.Add("/d");
+            info.ArgumentList.Add("/s");
+            info.ArgumentList.Add("/c");
+            info.ArgumentList.Add("exit /b 0");
             return new System.Diagnostics.Process { StartInfo = info };
         });
         var reported = new List<string>();
@@ -39,7 +38,7 @@ public class AppStateHubCaStartTests
         settings.TlsCaFile = settings.ManagedCaFilePath;
         var owner = new AppState(settings, new CredentialStore(false, Path.Combine(root, "credentials")),
             process, new LocalApiClient(), () => shell,
-            // Never enumerate or kill unrelated PowerShell processes.
+            // Never enumerate or kill unrelated cmd.exe processes.
             killOrphanedAgents: _ => { });
         try
         {

@@ -110,8 +110,7 @@ public class AppStateLocationTests
         var root = Path.Combine(Path.GetTempPath(), "LabTetherAgentTests", Guid.NewGuid().ToString("N"));
         var a = AppStateLocation.ForDirectory(Path.Combine(root, "a"));
         var b = AppStateLocation.ForDirectory(Path.Combine(root, "b"));
-        var binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),
-            "WindowsPowerShell", "v1.0", "powershell.exe");
+        var binary = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "ping.exe");
         using var first = Child(a);
         using var second = Child(b);
         string? firstStartupError = null;
@@ -157,7 +156,7 @@ public class AppStateLocationTests
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                ArgumentList = { "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30" }
+                ArgumentList = { "-n", "31", "127.0.0.1" }
             }
         };
         Assert.True(child.Start());
@@ -180,10 +179,9 @@ public class AppStateLocationTests
 
     private static AgentProcess Child(AppStateLocation location) => new(location, info =>
     {
-        info.ArgumentList.Add("-NoProfile");
-        info.ArgumentList.Add("-NonInteractive");
-        info.ArgumentList.Add("-Command");
-        info.ArgumentList.Add("Start-Sleep -Seconds 30");
+        info.ArgumentList.Add("-n");
+        info.ArgumentList.Add("31");
+        info.ArgumentList.Add("127.0.0.1");
         return new System.Diagnostics.Process { StartInfo = info };
     });
 }

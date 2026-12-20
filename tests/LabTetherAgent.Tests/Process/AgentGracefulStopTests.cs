@@ -49,7 +49,7 @@ public class AgentGracefulStopTests(ITestOutputHelper output)
             agent.OnOwnedExited += exit => exited.TrySetResult(exit);
 
             agent.Start(binary, env);
-            await hub.Connected.WaitAsync(TimeSpan.FromSeconds(60));
+            await hub.FirstHeartbeat.WaitAsync(TimeSpan.FromSeconds(60));
             var clock = Stopwatch.StartNew();
             await agent.StopAsync();
             clock.Stop();

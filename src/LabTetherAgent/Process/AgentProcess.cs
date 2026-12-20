@@ -12,6 +12,7 @@ public partial class AgentProcess : IDisposable
     // AppState shares this gate only for owner state changes. Process I/O and
     // all event subscribers run after releasing it.
     internal object LifecycleGate { get; } = new();
+    private static readonly TimeSpan LogDrainTimeout = TimeSpan.FromSeconds(1);
     private Child? _child;
     private long _generation;
     private readonly CrashRestartCoordinator _crashCoordinator = new();
@@ -120,8 +121,8 @@ public partial class AgentProcess : IDisposable
         try
         {
             if (!child.Process.Start()) throw new InvalidOperationException("agent process did not start");
-            _ = LogReader.ReadAsync(child.Process.StandardOutput, child.Logs.Token);
-            _ = LogReader.ReadAsync(child.Process.StandardError, child.Logs.Token);
+            child.StdoutReader = LogReader.ReadAsync(child.Process.StandardOutput, child.Logs.Token);
+            child.StderrReader = LogReader.ReadAsync(child.Process.StandardError, child.Logs.Token);
             child.Ownership = _ownership?.Remember(child.Process);
             var processId = child.Process.Id;
             bool publish;
@@ -204,6 +205,8 @@ public partial class AgentProcess : IDisposable
         }
         finally
         {
+            // Let the pipes drain final shutdown lines before cancelling.
+            await DrainLogsAsync(child);
             // This reference keeps A's resources alive through the await. It
             // never looks up B's log source or process when A completes.
             child.Logs.Cancel();
@@ -248,6 +251,7 @@ public partial class AgentProcess : IDisposable
         {
             try
             {
+                DrainLogs(child);
                 child.Logs.Cancel();
                 LogReader.AppendRaw($"Agent exited (code {exited.ExitCode})");
                 OnOwnedExited?.Invoke(exited);
@@ -293,6 +297,22 @@ public partial class AgentProcess : IDisposable
         child.Process.Dispose();
     }
 
+    private static async Task DrainLogsAsync(Child child)
+    {
+        var readers = Task.WhenAll(child.StdoutReader, child.StderrReader);
+        if (readers.IsCompleted) return;
+        try { await readers.WaitAsync(LogDrainTimeout); }
+        catch (TimeoutException) { }
+    }
+
+    private static void DrainLogs(Child child)
+    {
+        var readers = Task.WhenAll(child.StdoutReader, child.StderrReader);
+        if (readers.IsCompleted) return;
+        try { readers.Wait(LogDrainTimeout); }
+        catch (AggregateException) { }
+    }
+
     private static bool IsAlive(Child? child) => child is { Started: true };
 
     private static int TryGetExitCode(System.Diagnostics.Process process)
@@ -329,6 +349,8 @@ public partial class AgentProcess : IDisposable
         internal readonly System.Diagnostics.Process Process = process;
         internal readonly CancellationTokenSource Logs = new();
         internal readonly TaskCompletionSource<bool> StartCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task StdoutReader = Task.CompletedTask;
+        internal Task StderrReader = Task.CompletedTask;
         internal EventHandler? ExitHandler;
         internal AgentChildOwnership.Record? Ownership;
         internal long Generation;
