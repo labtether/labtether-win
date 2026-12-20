@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-2025-vs2026
@@ -69,10 +73,19 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.3'
+          cache-dependency-path: agent-core/go.sum
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: "10.0.403"
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/LabTetherAgent/LabTetherAgent.csproj', 'tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj', 'installer/LabTetherAgent.Installer.wixproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
@@ -117,13 +130,6 @@ jobs:
           --agent-repo "${GITHUB_WORKSPACE}/agent-core"
           --version "${GITHUB_REF_NAME}"
 
-      - name: Restore
-        run: >-
-          msbuild src/LabTetherAgent/LabTetherAgent.csproj
-          -t:Restore
-          -p:RuntimeIdentifier=win-x64
-          -p:Platform=x64
-
       - name: Build release tests
         run: >-
           msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj
@@ -131,6 +137,7 @@ jobs:
           -t:Build
           -p:Platform=x64
           -p:Configuration=Release
+          -p:RuntimeIdentifiers=win-x64
           -p:EnableMsixTooling=false
           -p:WindowsPackageType=None
           -p:GenerateAppxPackageOnBuild=false
@@ -188,6 +195,7 @@ jobs:
           -t:Publish
           -p:Configuration=Release
           -p:RuntimeIdentifier=win-x64
+          -p:RuntimeIdentifiers=win-x64
           -p:Platform=x64
           -p:SelfContained=true
           -p:WindowsPackageType=None

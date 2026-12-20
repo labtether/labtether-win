@@ -5,7 +5,12 @@ param(
     [Parameter(Mandatory)][string]$PayloadDir,
     [Parameter(Mandatory)][string]$OutputPath,
     # X.Y.Z. Defaults to the product version of the payload's LabTetherAgent.exe.
-    [string]$Version = ""
+    [string]$Version = "",
+    # Skip NuGet restore for iterative local QA when installer\obj already has
+    # project.assets.json. Clean and release builds always restore.
+    [switch]$NoRestore,
+    # WiX CAB compression level. Releases keep "high"; PR CI uses "mszip".
+    [ValidateSet("none", "low", "medium", "high", "mszip")][string]$MsiCompressionLevel = "high"
 )
 
 Set-StrictMode -Version Latest
@@ -54,18 +59,28 @@ $work = Join-Path ([IO.Path]::GetTempPath()) "labtether-msi-$([Guid]::NewGuid().
 try {
     $msbuild = Resolve-LabTetherMSBuild
     Write-Host "Building per-user MSI $Version from $payload..."
-    & $msbuild `
-        $project `
-        -restore `
-        -t:Build `
-        -p:Configuration=Release `
-        -p:Platform=x64 `
-        "-p:PayloadDir=$payload" `
-        "-p:ProductVersion=$Version" `
-        "-p:BaseIntermediateOutputPath=$work\obj\" `
-        "-p:OutputPath=$work\bin\" `
-        -nologo `
-        -verbosity:minimal
+    $msbuildArgs = @($project)
+    if ($NoRestore) {
+        $cachedAssets = Join-Path $repoRoot "installer\obj\project.assets.json"
+        if (-not (Test-Path -LiteralPath $cachedAssets -PathType Leaf)) {
+            throw "No cached MSI restore assets found at $cachedAssets; run without -NoRestore first."
+        }
+    }
+    else {
+        $msbuildArgs += @("-restore", "-p:BaseIntermediateOutputPath=$work\obj\")
+    }
+    $msbuildArgs += @(
+        "-t:Build",
+        "-p:Configuration=Release",
+        "-p:Platform=x64",
+        "-p:PayloadDir=$payload",
+        "-p:ProductVersion=$Version",
+        "-p:MsiCompressionLevel=$MsiCompressionLevel",
+        "-p:OutputPath=$work\bin\",
+        "-nologo",
+        "-verbosity:minimal"
+    )
+    & $msbuild @msbuildArgs
     if ($LASTEXITCODE -ne 0) {
         throw "MSI build failed with exit code $LASTEXITCODE"
     }

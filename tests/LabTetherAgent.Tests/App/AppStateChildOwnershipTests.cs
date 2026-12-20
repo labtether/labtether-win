@@ -123,7 +123,8 @@ public class AppStateChildOwnershipTests
                 process, Api, () => binary,
                 // The fixture owns only its two children. Never enumerate or
                 // kill other PowerShell processes on the shared QA host.
-                killOrphanedAgents: _ => { });
+                killOrphanedAgents: _ => { },
+                startupPollDelay: TimeSpan.FromMilliseconds(20));
         }
 
         public void Start()

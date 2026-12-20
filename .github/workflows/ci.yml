@@ -24,8 +24,27 @@ jobs:
           persist-credentials: false
       - name: Check line-limit gate behavior
         run: python3 -m unittest scripts/ci/test_line_limit.py
+      - name: Read pinned cloc SHA-256
+        id: cloc-meta
+        run: |
+          set -euo pipefail
+          sha="$(python3 -c 'import sys; sys.path.insert(0, "scripts/ci"); import importlib.util; s=importlib.util.spec_from_file_location("c", "scripts/ci/check-line-limit.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.CLOC_SHA256)')"
+          test -n "${sha}"
+          echo "sha256=${sha}" >> "${GITHUB_OUTPUT}"
+      - name: Cache cloc 2.10
+        id: cloc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cloc-2.10
+          key: cloc-2.10-${{ steps.cloc-meta.outputs.sha256 }}
+      - name: Download pinned cloc 2.10
+        if: steps.cloc-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/cloc-2.10"
+          curl -fsSL "https://raw.githubusercontent.com/AlDanial/cloc/eb5cef64db2b2d4380f501568cc584b7cab4ba50/cloc" -o "${RUNNER_TEMP}/cloc-2.10/cloc"
+          echo "${{ steps.cloc-meta.outputs.sha256 }}  ${RUNNER_TEMP}/cloc-2.10/cloc" | sha256sum -c -
       - name: Enforce full-repository line limit
-        run: python3 scripts/ci/check-line-limit.py
+        run: python3 scripts/ci/check-line-limit.py --cloc "${RUNNER_TEMP}/cloc-2.10/cloc"
       - name: Block personal details
         run: python3 scripts/ci/check-private-info.py
       # The release scripts refuse a tag whose tracked files hold a
@@ -33,6 +52,16 @@ jobs:
       # instead: v2.0.0 was tagged once with a literal test certificate.
       - name: Check release tracked-source policy
         run: bash scripts/release/check-tracked-source-policy.sh
+      - name: Enforce hosted workflow release boundary
+        run: |
+          bash scripts/release/test-source-only-workflows.sh
+          bash scripts/release/test-certum-secret-transport.sh
+      - name: Test safe release archive extractor
+        run: python3 -B scripts/release/test_safe_extract_windows_release.py
+      # The tests decode the protocol's /agent/status fixtures; a copy that
+      # differs from the commit it names must not pass.
+      - name: Check the local agent contract copy
+        run: python3 -B scripts/localagent-contract.py verify
 
   qa-plan:
     runs-on: ubuntu-latest
@@ -68,31 +97,16 @@ jobs:
 
   build-and-test:
     needs: [line-limit, qa-plan]
-    if: ${{ !cancelled() && (needs.line-limit.result != 'success' || needs.qa-plan.result != 'success' || needs.qa-plan.outputs.native_build != 'false') }}
+    if: needs.line-limit.result == 'success' && needs.qa-plan.result == 'success' && needs.qa-plan.outputs.native_build != 'false'
     runs-on: windows-2025-vs2026
     timeout-minutes: 25
     steps:
-      - name: Require source-size gate
-        shell: bash
-        env:
-          LINE_LIMIT_RESULT: ${{ needs.line-limit.result }}
-          QA_PLAN_RESULT: ${{ needs.qa-plan.result }}
-        run: |
-          test "${LINE_LIMIT_RESULT}" = success
-          test "${QA_PLAN_RESULT}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Enforce hosted workflow release boundary
-        shell: bash
-        run: |
-          bash scripts/release/test-source-only-workflows.sh
-          bash scripts/release/test-certum-secret-transport.sh
-      - name: Test cross-platform release archive policy
+      - name: Test Windows release archive policy and script syntax
         shell: pwsh
         run: |
-          python -B scripts/release/test_safe_extract_windows_release.py
-          if ($LASTEXITCODE -ne 0) { throw "Mac archive-policy fixtures failed." }
           ./scripts/release/test-windows-release-policy.ps1
           # Release-lane scripts only run on a release host; catch syntax
           # errors here instead of during a release.
@@ -113,9 +127,17 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.3'
+          cache-dependency-path: agent-core/go.sum
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: '10.0.403'
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/LabTetherAgent/LabTetherAgent.csproj', 'tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj', 'installer/LabTetherAgent.Installer.wixproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       # WinUI/MSIX projects use MSBuild tasks that ship with Visual Studio,
       # not the bare dotnet SDK. setup-msbuild puts the VS MSBuild on PATH
       # so the PRI/AppxPackage tasks resolve during restore and build.
@@ -127,12 +149,8 @@ jobs:
           ./scripts/build-bundled-agent.sh
           --agent-repo "${GITHUB_WORKSPACE}/agent-core"
           --version "ci-${GITHUB_SHA}"
-      # The tests decode the protocol's /agent/status fixtures; a copy that
-      # differs from the commit it names must not pass.
-      - name: Check the local agent contract copy
-        run: python -B scripts/localagent-contract.py verify
       - name: Restore
-        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -t:Restore -p:Platform=x64 -p:Configuration=Debug
+        run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -t:Restore -p:Platform=x64 -p:Configuration=Debug -p:RuntimeIdentifiers=win-x64
       - name: Build
         run: msbuild tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj -t:Build -p:Platform=x64 -p:Configuration=Debug -p:EnableMsixTooling=false -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false -p:RequireBundledAgent=true
       - name: Test
@@ -179,9 +197,17 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.3'
+          cache-dependency-path: agent-core/go.sum
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: '10.0.403'
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~\.nuget\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('global.json', 'src/LabTetherAgent/LabTetherAgent.csproj', 'tests/LabTetherAgent.Tests/LabTetherAgent.Tests.csproj', 'installer/LabTetherAgent.Installer.wixproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
       - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
       - name: Build bundled Go agent core
         shell: bash
@@ -198,6 +224,7 @@ jobs:
           -Arch x64
           -OutputDir "${env:RUNNER_TEMP}\labtether-installed-contract"
           -Msi
+          -MsiCompressionLevel mszip
       - name: Report the physical-host acceptance boundary
         shell: pwsh
         env:

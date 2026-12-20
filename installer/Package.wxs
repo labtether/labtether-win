@@ -18,7 +18,7 @@
            Compressed="yes">
     <SummaryInformation Description="LabTether Agent for Windows" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of LabTether Agent is already installed." />
-    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="$(var.MsiCompressionLevel)" />
 
     <Property Id="ARPHELPLINK" Value="https://labtether.com/docs" />
     <Property Id="ARPURLINFOABOUT" Value="https://labtether.com" />
